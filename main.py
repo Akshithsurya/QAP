@@ -7,6 +7,7 @@ Verify:  python q_architect_omni.py --selftest
 """
 import ast
 import functools
+import gzip
 import hashlib
 import json
 import math
@@ -16,7 +17,7 @@ import re
 import sys
 import threading
 import urllib.request
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from pathlib import Path
 
 stim = None
@@ -211,10 +212,9 @@ VIA_TYPES = {
 }
 
 
-def elliptic_k(m):
-    """Complete elliptic integral of the first kind K(m) via AGM (no SciPy)."""
-    m = max(1e-12, min(1.0 - 1e-12, float(m)))
-    a, b = 1.0, math.sqrt(1.0 - m)
+@functools.lru_cache(maxsize=512)
+def _elliptic_k_cached(m_round):
+    a, b = 1.0, math.sqrt(1.0 - m_round)
     for _ in range(18):
         a, b = 0.5 * (a + b), math.sqrt(a * b)
         if abs(a - b) < 1e-14:
@@ -222,14 +222,17 @@ def elliptic_k(m):
     return math.pi / (2.0 * a)
 
 
-def transmon_exact_spectrum(ej_ghz, ec_ghz, n_cut=25):
-    """Exact transmon Hamiltonian diagonalization in the charge basis |n>, n in [-n_cut, n_cut].
-    H = 4 * E_C * n^2 |n><n| - (E_J / 2) * (|n><n+1| + |n+1><n|).
-    Returns (f01_exact_ghz, alpha_exact_mhz).
-    """
+def elliptic_k(m):
+    """Complete elliptic integral of the first kind K(m) via AGM (cached)."""
+    m_clamped = max(1e-12, min(1.0 - 1e-12, float(m)))
+    return _elliptic_k_cached(round(m_clamped, 10))
+
+
+@functools.lru_cache(maxsize=512)
+def _transmon_exact_cached(ej_r, ec_r, n_cut):
     ns = np.arange(-n_cut, n_cut + 1, dtype=float)
-    diag = 4.0 * float(ec_ghz) * (ns ** 2)
-    off = np.full(len(ns) - 1, -0.5 * float(ej_ghz), dtype=float)
+    diag = 4.0 * ec_r * (ns ** 2)
+    off = np.full(len(ns) - 1, -0.5 * ej_r, dtype=float)
     h_mat = np.diag(diag) + np.diag(off, 1) + np.diag(off, -1)
     ev = np.linalg.eigvalsh(h_mat)
     f01_exact = max(0.5, float(ev[1] - ev[0]))
@@ -237,13 +240,13 @@ def transmon_exact_spectrum(ej_ghz, ec_ghz, n_cut=25):
     return f01_exact, alpha_exact_mhz
 
 
+def transmon_exact_spectrum(ej_ghz, ec_ghz, n_cut=25):
+    """Exact transmon Hamiltonian diagonalization in the charge basis |n>, n in [-n_cut, n_cut]."""
+    return _transmon_exact_cached(round(float(ej_ghz), 5), round(float(ec_ghz), 5), int(n_cut))
+
+
 def allocate_frequencies(n_q, edges, f01_ghz, alpha_mhz):
-    """Collision-free frequency assignment using DSATUR graph coloring.
-    Enforces:
-      - Neighbor spacing df >= 65 MHz (targets >= 70 MHz)
-      - Avoids |df - |alpha|| < 35 MHz (targets >= 40 MHz)
-      - Stays below |alpha| (cross-resonance straddling regime) where possible
-    """
+    """Collision-free frequency assignment using DSATUR graph coloring."""
     if n_q <= 0:
         return []
     abs_alpha = abs(float(alpha_mhz)) / 1000.0
@@ -339,62 +342,72 @@ def _suggest_detune_freq(node, q_freqs, edges, f01_ghz, alpha_mhz):
 
 
 def compute_material_stack(spec):
-    """Compute superconducting transmon + CPW + BCS + TLS + 3D-IC VIA physics."""
+    """Compute superconducting transmon + CPW + BCS + TLS + cQED readout + 3D-IC VIA physics."""
     sub = SUBSTRATES.get(spec.substrate, SUBSTRATES["sapphire"])
     met = METALS.get(spec.metal, METALS["ta_alpha"])
     pas = PASSIVATIONS.get(spec.passivation, PASSIVATIONS["uhv_anneal"])
     vt = VIA_TYPES.get(spec.via_type, VIA_TYPES["indium_bump"])
 
-    # 1. Cabrera-Mott AlOx barrier oxidation & Ambegaokar-Baratoff Josephson Junction
+    temp_k = max(0.008, spec.temp_mk / 1000.0)
+    # Ambegaokar-Baratoff Al/AlOx/Al junction with finite-T BCS gap suppression (Tc_Al = 1.20 K)
     exposure = max(0.05, spec.ox_pressure_torr * spec.ox_time_min)
     d_ox_nm = 0.92 + 0.145 * math.log1p(exposure)
     jc_ua_um2 = 4.9 * math.exp(-(d_ox_nm - 1.15) / 0.115)
-    ic_na = max(3.0, jc_ua_um2 * spec.jj_area_um2 * 1000.0)
-    delta_al_mev = 0.18
+    al_gap_ratio = math.sqrt(max(0.05, 1.0 - (temp_k / 1.20) ** 4))
+    delta_al_mev = 0.18 * al_gap_ratio
+    ic_na = max(3.0, jc_ua_um2 * spec.jj_area_um2 * 1000.0 * al_gap_ratio * math.tanh(0.18 * 11.6045 / (2.0 * temp_k)))
     rn_kohm = (math.pi * delta_al_mev / 2.0) / (ic_na * 1e-3)
-    lj_nh = 329.1 / ic_na  # Phi0 / (2*pi*Ic) in nH
+    lj_nh = 329.105 / ic_na
 
-    # Transmon EJ, EC, f01, anharmonicity alpha (perturbative approx + exact charge-basis)
-    ej_ghz = 0.4967 * ic_na  # Phi0 * Ic / (2*pi*h)
+    ej_ghz = 0.49669 * ic_na
     eps_eff = 0.5 * (1.0 + sub["eps_r"])
     c_shunt_ff = 14.0 + 0.20 * eps_eff * (spec.pad_width_um / max(6.0, spec.pad_gap_um)) * 12.0
     c_shunt_ff = max(25.0, min(180.0, c_shunt_ff))
-    ec_ghz = 19.37 / c_shunt_ff
+    ec_ghz = 19.3703 / c_shunt_ff
     f01_approx_ghz = max(1.2, math.sqrt(8.0 * ej_ghz * ec_ghz) - ec_ghz)
     alpha_approx_mhz = -ec_ghz * 1000.0
     f01_exact_ghz, alpha_exact_mhz = transmon_exact_spectrum(ej_ghz, ec_ghz)
-    # Use exact charge-basis diagonalization downstream (both exact and perturbative are reported)
     f01_ghz = f01_exact_ghz
     alpha_mhz = alpha_exact_mhz
     f01_diff_mhz = round((f01_exact_ghz - f01_approx_ghz) * 1000.0, 1)
     alpha_diff_mhz = round(alpha_exact_mhz - alpha_approx_mhz, 1)
     ej_ec = ej_ghz / ec_ghz
 
-    # 2. CPW Readout Resonator (Conformal mapping + kinetic inductance)
+    # Koch et al. (2007) asymptotic peak-to-peak charge dispersion epsilon_0 (MHz)
+    charge_disp_mhz = 16.0 * math.sqrt(2.0 / math.pi) * ((ej_ec / 2.0) ** 0.75) * math.exp(-math.sqrt(8.0 * ej_ec)) * ec_ghz * 1000.0
+
+    # Exact conformal-mapping CPW geometric inductance L_g + sheet kinetic inductance L_k (Gao 2008)
     k0 = spec.cpw_w_um / (spec.cpw_w_um + 2.0 * spec.cpw_s_um)
     k0p = math.sqrt(max(1e-12, 1.0 - k0 * k0))
     ratio_k = elliptic_k(k0p * k0p) / elliptic_k(k0 * k0)
+    mu0 = 4.0 * math.pi * 1e-7
+    lg_h_per_m = (mu0 / 4.0) * ratio_k
+    lk_h_per_m = (met["lk_ph_sq"] * 1e-12) / (max(3.0, spec.cpw_w_um) * 1e-6)
+    lk_corr = (lg_h_per_m + lk_h_per_m) / max(1e-12, lg_h_per_m)
+    alpha_k = lk_h_per_m / max(1e-12, lg_h_per_m + lk_h_per_m)
     z0_geom = (30.0 * math.pi / math.sqrt(eps_eff)) * ratio_k
-    lk_corr = 1.0 + 0.015 * met["lk_ph_sq"] * (10.0 / max(3.0, spec.cpw_w_um))
-    alpha_k = (lk_corr - 1.0) / lk_corr  # kinetic inductance fraction
     z0_ohm = z0_geom * math.sqrt(lk_corr)
-    v_ph = 2.998e8 / math.sqrt(eps_eff * lk_corr)
-    f_res_ghz = v_ph / (4.0 * spec.res_len_mm * 1e-3) / 1e9  # lambda/4 resonator
+    v_ph = 2.99792458e8 / math.sqrt(eps_eff * lk_corr)
+    f_res_ghz = v_ph / (4.0 * spec.res_len_mm * 1e-3) / 1e9
 
-    # 3. 3D-IC VIA / TSV Parasitics
     n_q = max(1, len(spec.qubits)) if spec.qubits else 4
     n_vias = max(0, len(spec.vias)) if spec.vias else 0
     via_l_total_ph = n_vias * vt["l_ph"]
     via_loss = (n_vias / max(1.0, n_q)) * vt["loss_per_via"]
 
-    # 4. Detailed Coherence Loss Budget (Bulk + MA/MS/SA Interfaces + VIA + Purcell + Quasiparticles)
+    # Multi-interface TLS participation model (MA, MS, SA) with thermal TLS saturation tanh(hf / 2kBT)
     omega = 2.0 * math.pi * f01_ghz * 1e9
     gap_scale = (20.0 / max(6.0, spec.pad_gap_um)) ** 0.85
     p_ma = 0.45e-4 * gap_scale * (met["oxide_nm"] / 3.0)
-    p_ms = 0.70e-4 * gap_scale
-    p_sa = 0.45e-4 * gap_scale
-    loss_bulk = sub["tan_d"] * 0.82
-    loss_surf = (p_ma + p_ms + p_sa) * met["surf_tan_d"] * pas["tls_mult"]
+    p_ms = 0.70e-4 * gap_scale * (9.4 / max(3.5, sub["eps_r"])) ** 0.25
+    p_sa = 0.45e-4 * gap_scale * (9.4 / max(3.5, sub["eps_r"])) ** 0.35
+    hf_kt = (0.0479924 * f01_ghz) / temp_k
+    tls_sat = math.tanh(min(40.0, 0.5 * hf_kt))
+    loss_bulk = sub["tan_d"] * 0.82 * tls_sat
+    loss_ma = p_ma * met["surf_tan_d"] * pas["tls_mult"] * tls_sat
+    loss_ms = p_ms * (0.75 * met["surf_tan_d"] + 0.25 * 2.5e-3) * pas["tls_mult"] * tls_sat
+    loss_sa = p_sa * (1.8e-3 * pas["tls_mult"]) * tls_sat
+    loss_surf = loss_ma + loss_ms + loss_sa
     tan_d_eff = loss_bulk + loss_surf + via_loss
     q_int = 1.0 / max(1e-9, tan_d_eff)
     t1_bulk_us = (1.0 / max(1e-12, loss_bulk) / omega) * 1e6
@@ -402,35 +415,67 @@ def compute_material_stack(spec):
     t1_via_us = (1.0 / max(1e-12, via_loss) / omega) * 1e6 if via_loss > 0 else 1e9
     t1_tls_us = (q_int / omega) * 1e6
 
-    # Purcell limit (with optional bandpass Purcell filter suppression ~18x)
-    delta_ghz = max(0.08, abs(f01_ghz - f_res_ghz))
-    kappa_mhz = 0.65
+    # Self-consistent resonator Q_ext, loaded Q_L, linewidth kappa/2pi, and Purcell limit
+    q_ext = 1.15e4
+    q_tot = 1.0 / (1.0 / q_int + 1.0 / q_ext)
+    kappa_mhz = (f_res_ghz * 1000.0) / q_tot
+    delta_signed_ghz = f01_ghz - f_res_ghz
+    delta_ghz = max(0.08, abs(delta_signed_ghz))
     g_ghz = spec.coupling_g_mhz / 1000.0
     purcell_supp = 18.0 if getattr(spec, "purcell_filter", False) else 1.0
     gamma_purcell_hz = ((g_ghz / delta_ghz) ** 2 * (kappa_mhz * 1e6) * 2.0 * math.pi) / purcell_supp
     t1_purcell_us = 1e6 / max(1.0, gamma_purcell_hz)
 
-    # BCS & Mattis-Bardeen Thermal Quasiparticle Loss
-    temp_k = max(0.008, spec.temp_mk / 1000.0)
+    # BCS quasiparticle relaxation
     tc_eff = min(met["tc_k"], vt["tc_k"]) if n_vias > 0 else met["tc_k"]
-    bcs_gap_uev = 1.764 * 86.173 * met["tc_k"]
-    pair_break_ghz = 2.0 * bcs_gap_uev * 0.2418  # 2*Delta / h in GHz
+    bcs_gap_uev = 1.764 * 86.1733 * met["tc_k"]
+    pair_break_ghz = 2.0 * bcs_gap_uev * 0.241799
     delta_k = 1.764 * tc_eff * math.sqrt(max(0.01, 1.0 - (temp_k / max(0.05, tc_eff)) ** 4))
     x_qp = math.sqrt(2.0 * math.pi * temp_k / max(0.1, delta_k)) * math.exp(-delta_k / temp_k) + 1e-7
     gamma_qp_hz = x_qp * omega * 0.045
     t1_qp_us = 1e6 / max(1.0, gamma_qp_hz)
 
     t1_us = 1.0 / (1.0 / t1_tls_us + 1.0 / t1_purcell_us + 1.0 / t1_qp_us)
-    t_phi_us = max(25.0, t1_us * 1.45 * (1.0 / pas["tls_mult"]))
-    t2_us = 1.0 / (1.0 / (2.0 * t1_us) + 1.0 / t_phi_us)
 
-    # Dispersive shift chi (using exact |alpha|) and thermal excited population
+    # Exact dispersive shift chi/2pi (MHz) using exact |alpha| and signed detuning
     abs_alpha_exact_ghz = abs(alpha_mhz) / 1000.0
-    chi_mhz = -(g_ghz ** 2 / delta_ghz) * (abs_alpha_exact_ghz / max(0.05, delta_ghz + abs_alpha_exact_ghz)) * 1000.0
-    hf_kt = (0.04799 * f01_ghz) / temp_k
+    denom_chi = delta_signed_ghz - abs_alpha_exact_ghz if delta_signed_ghz < 0 else delta_signed_ghz + abs_alpha_exact_ghz
+    if abs(denom_chi) < 0.06:
+        denom_chi = 0.06 if denom_chi >= 0 else -0.06
+    chi_mhz = -(g_ghz ** 2 / max(0.08, abs(delta_signed_ghz))) * (abs_alpha_exact_ghz / max(0.06, abs(denom_chi))) * 1000.0
+
+    # Physics-based pure dephasing T_phi: Clerk-Utami thermal photon shot noise + charge dispersion + 1/f TLS floor
+    t_eff_rad_k = max(temp_k, 0.042)
+    n_th_res = 1.0 / max(1e-6, math.exp(min(60.0, (0.0479924 * f_res_ghz) / t_eff_rad_k)) - 1.0)
+    kappa_rad_s = 2.0 * math.pi * kappa_mhz * 1e6
+    chi_rad_s = 2.0 * math.pi * abs(chi_mhz) * 1e6
+    z_cu = (1.0 + 2j * chi_rad_s / kappa_rad_s) ** 2 + (8j * chi_rad_s * n_th_res) / kappa_rad_s
+    gamma_phi_th = max(0.0, 0.5 * kappa_rad_s * (np.sqrt(z_cu).real - 1.0))
+    gamma_phi_charge = 2.0 * math.pi * (charge_disp_mhz * 1e6) * 0.08
+    gamma_phi_1f = (1.0 / max(40e-6, t1_us * 1e-6 * 1.9 / pas["tls_mult"]))
+    t_phi_us = 1e6 / max(1.0, gamma_phi_th + gamma_phi_charge + gamma_phi_1f)
+    t_phi_echo_us = 1e6 / max(1.0, gamma_phi_th + 0.18 * gamma_phi_charge + 0.35 * gamma_phi_1f)
+    t2_us = 1.0 / (1.0 / (2.0 * t1_us) + 1.0 / t_phi_us)
+    t2_echo_us = 1.0 / (1.0 / (2.0 * t1_us) + 1.0 / t_phi_echo_us)
+
+    # Thermal qubit population
     p_th = 1.0 / (1.0 + math.exp(min(60.0, hf_kt)))
 
-    # 5. Multi-Qubit Layout, Frequency Allocation, Collisions, QV, QEC & Yield
+    # Analytical cQED single-shot dispersive readout fidelity (Blais et al. 2021)
+    n_crit = (delta_ghz ** 2) / max(1e-6, 4.0 * g_ghz * g_ghz)
+    n_ro = min(0.25 * n_crit, 12.0)
+    tau_ro_us = 0.40
+    eta_chain = 0.45
+    ratio_2chi_k = (2.0 * abs(chi_mhz)) / max(0.05, kappa_mhz)
+    snr_ro = 2.0 * math.sqrt(max(0.0, eta_chain * n_ro * kappa_rad_s * (tau_ro_us * 1e-6))) * (
+        ratio_2chi_k / math.sqrt(1.0 + ratio_2chi_k * ratio_2chi_k)
+    )
+    err_sep = 0.5 * math.erfc(snr_ro / (2.0 * math.sqrt(2.0)))
+    err_t1_ro = 0.5 * (1.0 - math.exp(-tau_ro_us / max(0.5, 2.0 * t1_us)))
+    err_th_ro = p_th
+    readout_err = min(0.35, max(0.001, err_sep + err_t1_ro + err_th_ro))
+    readout_fid_pct = round((1.0 - readout_err) * 100.0, 2)
+
     layers_used = sorted({int(q[2]) for q in spec.qubits}) if spec.qubits else [0]
     auto_freqs = allocate_frequencies(n_q, spec.edges or [], f01_ghz, alpha_mhz)
     q_freqs = []
@@ -464,21 +509,18 @@ def compute_material_stack(spec):
                     "suggested_freq_b": _suggest_detune_freq(b, q_freqs, spec.edges, f01_ghz, alpha_mhz),
                 })
 
-    # Gate error & surface code threshold metrics
     p2q_base = min(0.12, max(0.0018, (0.28 / max(10.0, t1_us)) + 0.0022 + 0.004 * len(collisions)))
     p1q_base = p2q_base / 8.0
-    readout_err = min(0.15, max(0.003, p_th + 0.004 + (0.006 if abs(chi_mhz) < 0.35 else 0.0)))
     zz_khz = round(min(200.0, max(2.0, 12.0 + 18.0 * (g_ghz / 0.075) ** 2 + 25.0 * len(collisions))), 1)
 
-    p_th_surface = 0.01  # 1% surface code threshold
+    p_th_surface = 0.01
     qec_ratio = round(p2q_base / p_th_surface, 2)
     qv_log2 = min(n_q, max(1, int(math.floor(math.sqrt(max(1.0, 1.0 / max(1e-4, p2q_base * 1.15)))))))
     yield_pct = round(100.0 * math.exp(-0.0065 * n_q - 0.004 * n_vias - 0.12 * len(collisions)), 1)
 
-    # Quantum DRC Checks
     warnings = []
     if ej_ec < 25:
-        warnings.append(f"Charge-noise sensitive: EJ/EC={ej_ec:.1f} (<25). Increase JJ area or shorten oxidation.")
+        warnings.append(f"Charge-noise sensitive: EJ/EC={ej_ec:.1f} (<25, eps0={charge_disp_mhz:.3f} MHz). Increase JJ area or shorten oxidation.")
     if ej_ec > 110:
         warnings.append(f"Weak anharmonicity: EJ/EC={ej_ec:.1f} (>110). Leakage risk on fast gates.")
     if abs(z0_ohm - 50.0) > 6.0:
@@ -486,6 +528,8 @@ def compute_material_stack(spec):
     purcell_thresh = 0.20 if getattr(spec, "purcell_filter", False) else 0.45
     if delta_ghz < purcell_thresh:
         warnings.append(f"Purcell risk: |f01 - fr|={delta_ghz:.2f} GHz (<{purcell_thresh:.2f} GHz). Detune resonator length or enable Purcell filter.")
+    if snr_ro < 3.5:
+        warnings.append(f"Low readout SNR ({snr_ro:.2f}, F_ro={readout_fid_pct:.1f}%): increase coupling g/2pi or optimize 2|chi|/kappa.")
     if spec.temp_mk > 45:
         warnings.append(f"Elevated MXC temp ({spec.temp_mk} mK): thermal excitation P(1)={p_th*100:.2f}%.")
     if collisions:
@@ -493,29 +537,51 @@ def compute_material_stack(spec):
     if n_vias > n_q * 3:
         warnings.append(f"High VIA density ({n_vias} vias for {n_q} qubits): excess parasitic inductance ({via_l_total_ph:.0f} pH).")
 
-    # VNA Multiplexed |S21(f)| Spectroscopy + Time-Domain Traces
+    # Vectorized VNA Multiplexed |S21(f)| Spectroscopy for BOTH |0> and |1> states
+    chi_ghz = chi_mhz / 1000.0
     res_freqs = [round(f_res_ghz + (i - (n_q - 1) / 2.0) * 0.042, 4) for i in range(n_q)]
-    f_lo = min(res_freqs) - 0.08
-    f_hi = max(res_freqs) + 0.08
+    rf0 = np.asarray(res_freqs, dtype=float) + chi_ghz
+    rf1 = np.asarray(res_freqs, dtype=float) - chi_ghz
+    f_lo = float(min(rf0[0], rf1[0])) - 0.075
+    f_hi = float(max(rf0[-1], rf1[-1])) + 0.075
     coarse = np.linspace(f_lo, f_hi, 220)
-    fine_pts = [np.linspace(fr - 0.004, fr + 0.004, 15) for fr in res_freqs]
-    f_grid = np.unique(np.concatenate([coarse] + fine_pts))
-    s21_db = []
-    q_ext = 1.8e4
-    for f in f_grid:
-        s_tot = 1.0 + 0j
-        for fr in res_freqs:
-            q_tot = 1.0 / (1.0 / q_int + 1.0 / q_ext)
-            det = 2.0 * q_tot * (f - fr) / fr
-            s_tot *= 1.0 - (q_tot / q_ext) / (1.0 + 1j * det)
-        s21_db.append(round(20.0 * math.log10(max(1e-5, abs(s_tot))), 2))
+    fine_offsets = np.linspace(-0.004, 0.004, 15)
+    f_grid = np.unique(np.concatenate([
+        coarse,
+        (rf0[:, None] + fine_offsets[None, :]).ravel(),
+        (rf1[:, None] + fine_offsets[None, :]).ravel(),
+    ]))
+    det0 = 2.0 * q_tot * (f_grid[:, None] - rf0[None, :]) / rf0[None, :]
+    det1 = 2.0 * q_tot * (f_grid[:, None] - rf1[None, :]) / rf1[None, :]
+    s_tot0 = np.prod(1.0 - (q_tot / q_ext) / (1.0 + 1j * det0), axis=1)
+    s_tot1 = np.prod(1.0 - (q_tot / q_ext) / (1.0 + 1j * det1), axis=1)
+    s21_db = np.round(20.0 * np.log10(np.maximum(1e-5, np.abs(s_tot0))), 2).tolist()
+    s21_db_1 = np.round(20.0 * np.log10(np.maximum(1e-5, np.abs(s_tot1))), 2).tolist()
 
-    # T1 decay & Ramsey traces
-    t_us_grid = np.linspace(0, min(350.0, t1_us * 3.0), 48)
-    t1_trace = [round(math.exp(-t / max(1.0, t1_us)), 4) for t in t_us_grid]
-    ramsey_trace = [round(0.5 * (1.0 + math.exp(-t / max(1.0, t2_us)) * math.cos(2.0 * math.pi * 0.08 * t)), 4) for t in t_us_grid]
+    # Zoomed single-resonator dispersive doublet around q0 (showing exact 2*chi separation vs kappa)
+    f_mid0 = float(res_freqs[0])
+    span_z = max(0.0035, abs(chi_ghz) * 3.8 + (kappa_mhz / 1000.0) * 3.5)
+    f_zoom = np.linspace(f_mid0 - span_z, f_mid0 + span_z, 120)
+    sz0 = 1.0 - (q_tot / q_ext) / (1.0 + 1j * 2.0 * q_tot * (f_zoom - (f_mid0 + chi_ghz)) / (f_mid0 + chi_ghz))
+    sz1 = 1.0 - (q_tot / q_ext) / (1.0 + 1j * 2.0 * q_tot * (f_zoom - (f_mid0 - chi_ghz)) / (f_mid0 - chi_ghz))
+    s21_zoom_0 = np.round(20.0 * np.log10(np.maximum(1e-5, np.abs(sz0))), 2).tolist()
+    s21_zoom_1 = np.round(20.0 * np.log10(np.maximum(1e-5, np.abs(sz1))), 2).tolist()
 
-    # Dilution Fridge Thermal Budget
+    # Deterministic Single-Shot IQ Constellation (44 shots per state with T1 decay & thermal flips)
+    iq_rng = np.random.default_rng(1337)
+    sep_half = min(3.8, max(0.35, snr_ro * 0.5))
+    iq0_pts = iq_rng.normal(loc=[-sep_half, 0.0], scale=1.0, size=(44, 2))
+    iq1_pts = iq_rng.normal(loc=[sep_half, 0.0], scale=1.0, size=(44, 2))
+    n_t1_flip = int(round(44 * min(0.45, err_t1_ro)))
+    if n_t1_flip > 0:
+        iq1_pts[:n_t1_flip] = iq_rng.normal(loc=[-sep_half * 0.7, 0.0], scale=1.0, size=(n_t1_flip, 2))
+
+    # Time-Domain Traces: T1, Ramsey T2*, and Hahn Echo T2E envelope
+    t_us_grid = np.linspace(0.0, min(350.0, t1_us * 3.0), 56)
+    t1_trace = np.round(np.exp(-t_us_grid / max(1.0, t1_us)), 4).tolist()
+    ramsey_trace = np.round(0.5 * (1.0 + np.exp(-t_us_grid / max(1.0, t2_us)) * np.cos(2.0 * math.pi * 0.08 * t_us_grid)), 4).tolist()
+    echo_trace = np.round(0.5 * (1.0 + np.exp(-t_us_grid / max(1.0, t2_echo_us))), 4).tolist()
+
     cryo_stages = [
         {"stage": "50 K Shield", "temp": "50 K", "load_uw": round(18000 + n_q * 420, 1), "cap_uw": 40000},
         {"stage": "4 K Pulse Tube", "temp": "4.0 K", "load_uw": round(1200 + n_q * 85, 1), "cap_uw": 15000},
@@ -526,17 +592,27 @@ def compute_material_stack(spec):
 
     return {
         "substrate": sub, "metal": met, "passivation": pas, "via_info": vt,
-        "d_ox_nm": round(d_ox_nm, 2), "ic_na": round(ic_na, 1), "rn_kohm": round(rn_kohm, 2),
+        "d_ox_nm": round(d_ox_nm, 2), "jc_ua_um2": round(jc_ua_um2, 2),
+        "ic_na": round(ic_na, 1), "rn_kohm": round(rn_kohm, 2),
         "lj_nh": round(lj_nh, 2), "c_shunt_ff": round(c_shunt_ff, 1),
         "bcs_gap_uev": round(bcs_gap_uev, 1), "pair_break_ghz": round(pair_break_ghz, 0),
         "alpha_k_pct": round(alpha_k * 100.0, 2), "x_qp": float(f"{x_qp:.2e}"),
+        "charge_disp_mhz": round(charge_disp_mhz, 4),
+        "p_interfaces": {
+            "ma_ppm": round(p_ma * 1e6, 1), "ms_ppm": round(p_ms * 1e6, 1), "sa_ppm": round(p_sa * 1e6, 1),
+            "tls_sat": round(tls_sat, 3),
+        },
         "ej_ghz": round(ej_ghz, 2), "ec_ghz": round(ec_ghz, 3), "ej_ec": round(ej_ec, 1),
         "f01_ghz": round(f01_ghz, 3), "alpha_mhz": round(alpha_mhz, 1),
         "f01_approx_ghz": round(f01_approx_ghz, 3), "alpha_approx_mhz": round(alpha_approx_mhz, 1),
         "f01_exact_ghz": round(f01_exact_ghz, 3), "alpha_exact_mhz": round(alpha_exact_mhz, 1),
         "f01_diff_mhz": f01_diff_mhz, "alpha_diff_mhz": alpha_diff_mhz,
-        "z0_ohm": round(z0_ohm, 1), "f_res_ghz": round(f_res_ghz, 3), "chi_mhz": round(chi_mhz, 2),
+        "z0_ohm": round(z0_ohm, 1), "f_res_ghz": round(f_res_ghz, 3),
+        "chi_mhz": round(chi_mhz, 2), "kappa_mhz": round(kappa_mhz, 3),
+        "q_ext": round(q_ext, 0), "q_tot": round(q_tot, 0),
         "q_int": round(q_int, 0), "t1_us": round(t1_us, 1), "t2_us": round(t2_us, 1),
+        "t2_echo_us": round(t2_echo_us, 1), "t_phi_us": round(t_phi_us, 1),
+        "n_th_res": float(f"{n_th_res:.2e}"),
         "t1_bulk_us": round(t1_bulk_us, 1), "t1_surf_us": round(t1_surf_us, 1),
         "t1_via_us": round(t1_via_us, 1), "t1_tls_us": round(t1_tls_us, 1),
         "t1_purcell_us": round(t1_purcell_us, 1), "t1_qp_us": round(t1_qp_us, 1),
@@ -544,6 +620,15 @@ def compute_material_stack(spec):
         "n_vias": n_vias, "via_l_total_ph": round(via_l_total_ph, 1),
         "qubit_freqs": q_freqs, "res_freqs": res_freqs, "collisions": collisions,
         "collision_edges": collision_edges,
+        "readout_metrics": {
+            "fidelity_pct": readout_fid_pct, "snr": round(snr_ro, 2),
+            "n_crit": round(n_crit, 1), "n_ro": round(n_ro, 1),
+            "tau_ro_ns": int(tau_ro_us * 1000), "two_chi_over_kappa": round(ratio_2chi_k, 2),
+            "err_sep_pct": round(err_sep * 100.0, 3), "err_t1_pct": round(err_t1_ro * 100.0, 3),
+            "err_th_pct": round(err_th_ro * 100.0, 3),
+            "iq0": np.round(iq0_pts, 2).tolist(), "iq1": np.round(iq1_pts, 2).tolist(),
+            "sep_half": round(sep_half, 2),
+        },
         "qv_log2": qv_log2, "qec_ratio": qec_ratio, "yield_pct": yield_pct,
         "estimates": {"yield_pct": True, "qv_log2": True, "zz_khz": True},
         "provenance": {
@@ -551,19 +636,24 @@ def compute_material_stack(spec):
             "alpha_mhz": {"kind": "computed", "method": "Exact charge-basis (f12 - f01)"},
             "f01_approx_ghz": {"kind": "computed", "method": "Perturbative transmon sqrt(8*EJ*EC) - EC (Koch et al. 2007)"},
             "alpha_approx_mhz": {"kind": "computed", "method": "Perturbative transmon -EC (Koch et al. 2007)"},
-            "z0_ohm": {"kind": "computed", "method": "Conformal-mapping CPW impedance with kinetic inductance"},
-            "f_res_ghz": {"kind": "computed", "method": "Quarter-wave CPW resonator frequency"},
-            "chi_mhz": {"kind": "computed", "method": "Dispersive shift using exact |alpha|"},
+            "z0_ohm": {"kind": "computed", "method": "Exact conformal-mapping CPW L_g + sheet kinetic inductance L_k"},
+            "f_res_ghz": {"kind": "computed", "method": "Quarter-wave CPW resonator frequency with exact kinetic inductance"},
+            "chi_mhz": {"kind": "computed", "method": "Dispersive shift using exact |alpha| and signed detuning"},
+            "kappa_mhz": {"kind": "computed", "method": "Self-consistent loaded resonator linewidth fr / QL"},
             "bcs_gap_uev": {"kind": "computed", "method": "Weak-coupling BCS 1.764*kB*Tc from published Tc"},
-            "t1_us": {"kind": "estimate", "method": "Phenomenological bulk + MA/MS/SA TLS + Purcell + BCS quasiparticle budget"},
-            "t2_us": {"kind": "estimate", "method": "Phenomenological T_phi = 1.45*T1 / tls_mult"},
+            "t1_us": {"kind": "computed", "method": "Bulk + MA/MS/SA TLS (with tanh saturation) + Purcell + BCS quasiparticle budget"},
+            "t2_us": {"kind": "computed", "method": "Clerk-Utami thermal photon shot noise + charge dispersion + 1/f TLS dephasing"},
+            "readout_fidelity": {"kind": "computed", "method": "Analytical cQED IQ SNR + T1 mid-readout decay + thermal population"},
             "yield_pct": {"kind": "estimate", "method": "Heuristic collision and wafer-size yield model"},
             "qv_log2": {"kind": "estimate", "method": "Heuristic effective-depth estimate"},
             "zz_khz": {"kind": "estimate", "method": "Effective coupling ZZ crosstalk estimate"},
         },
         "warnings": warnings,
-        "vna": {"f_ghz": [round(float(x), 4) for x in f_grid], "s21_db": s21_db},
-        "traces": {"t_us": [round(float(x), 1) for x in t_us_grid], "t1": t1_trace, "ramsey": ramsey_trace},
+        "vna": {
+            "f_ghz": np.round(f_grid, 4).tolist(), "s21_db": s21_db, "s21_db_1": s21_db_1,
+            "f_zoom_ghz": np.round(f_zoom, 5).tolist(), "s21_zoom_0": s21_zoom_0, "s21_zoom_1": s21_zoom_1,
+        },
+        "traces": {"t_us": np.round(t_us_grid, 1).tolist(), "t1": t1_trace, "ramsey": ramsey_trace, "echo": echo_trace},
         "cryo_stages": cryo_stages,
         "sim_params": {
             "t1": round(t1_us, 1), "t2": round(t2_us, 1),
@@ -576,9 +666,6 @@ def compute_material_stack(spec):
 # ============================================================================
 # 1B. ATOMIC CRYSTAL ENGINE (LATTICES, DEFECTS, SLABS, INTERFACES, XRD, I/O)
 # ============================================================================
-# Atomic data: Z, IUPAC 2021 standard atomic weight (amu), covalent radius (A,
-# Cordero et al. 2008), CPK color, and Cromer-Mann X-ray form factor parameters
-# (a1, b1, a2, b2, a3, b3, a4, b4, c) from Int. Tables for Crystallography Vol. C.
 ELEMENTS_DATA = {
     "H":  {"Z": 1,  "mass": 1.008,   "r_cov": 0.31, "color": "#e2e8f0", "cm": (0.489918, 20.6593, 0.262003, 7.74039, 0.196767, 49.5519, 0.049879, 2.20159, 0.001305)},
     "B":  {"Z": 5,  "mass": 10.81,   "r_cov": 0.84, "color": "#f59e0b", "cm": (2.0545, 23.2185, 1.3326, 1.0210, 1.0979, 60.3498, 0.7068, 0.1403, -0.1932)},
@@ -605,9 +692,7 @@ ELEMENTS_DATA = {
 
 
 def _gen_corundum_basis():
-    """Generate 30-atom hexagonal conventional cell of alpha-Al2O3 (R-3c, #167).
-    Coordinates from Lewis, Schwarzenbach & Flack, Acta Cryst. A38 (1982) 733.
-    """
+    """Generate 30-atom hexagonal conventional cell of alpha-Al2O3 (R-3c, #167)."""
     z_al = 0.35216
     x_o = 0.30624
     shifts = [(0.0, 0.0, 0.0), (2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), (1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0)]
@@ -626,9 +711,7 @@ def _gen_corundum_basis():
 
 
 def _gen_quartz_basis():
-    """Generate 9-atom alpha-quartz SiO2 cell (P3_221, #154).
-    Coordinates from Levien, Prewitt & Weidner, Am. Mineral. 65 (1980) 920.
-    """
+    """Generate 9-atom alpha-quartz SiO2 cell (P3_221, #154)."""
     u = 0.4697
     x, y, z = 0.4135, 0.2669, 0.1191
     si = [(u, 0.0, 0.0), (0.0, u, 2.0 / 3.0), (-u, -u, 1.0 / 3.0)]
@@ -790,7 +873,6 @@ CRYSTAL_DB = {
 
 
 def cell_params_to_vectors(a, b, c, alpha=90.0, beta=90.0, gamma=90.0):
-    """Convert crystallographic cell parameters (A, degrees) to 3x3 row-vector matrix."""
     al = math.radians(alpha)
     be = math.radians(beta)
     ga = math.radians(gamma)
@@ -805,7 +887,6 @@ def cell_params_to_vectors(a, b, c, alpha=90.0, beta=90.0, gamma=90.0):
 
 
 def vectors_to_cell_params(vecs):
-    """Convert 3x3 row-vector lattice matrix to cell parameters (a, b, c, alpha, beta, gamma)."""
     a_v, b_v, c_v = [np.array(v, float) for v in vecs]
     a = float(np.linalg.norm(a_v))
     b = float(np.linalg.norm(b_v))
@@ -824,7 +905,6 @@ def vectors_to_cell_params(vecs):
 
 
 def _sync_atom_coords(structure):
-    """Recompute fractional coordinates from Cartesian (x, y, z) and re-index atom IDs."""
     mat = np.array(structure["lattice_vectors"], float)
     inv_mat = np.linalg.inv(mat)
     atoms = []
@@ -833,14 +913,9 @@ def _sync_atom_coords(structure):
         frac = pos @ inv_mat
         el = str(at["el"]).strip()
         atoms.append({
-            "id": idx,
-            "el": el,
-            "x": round(float(pos[0]), 6),
-            "y": round(float(pos[1]), 6),
-            "z": round(float(pos[2]), 6),
-            "fx": round(float(frac[0]), 6),
-            "fy": round(float(frac[1]), 6),
-            "fz": round(float(frac[2]), 6),
+            "id": idx, "el": el,
+            "x": round(float(pos[0]), 6), "y": round(float(pos[1]), 6), "z": round(float(pos[2]), 6),
+            "fx": round(float(frac[0]), 6), "fy": round(float(frac[1]), 6), "fz": round(float(frac[2]), 6),
             "tag": str(at.get("tag", "bulk")),
         })
     structure["atoms"] = atoms
@@ -849,7 +924,6 @@ def _sync_atom_coords(structure):
 
 
 def build_crystal(material_id="si_hr", nx=1, ny=1, nz=1):
-    """Build a crystal structure or supercell from published lattice parameters."""
     if material_id not in CRYSTAL_DB:
         raise ValueError(f"Unknown crystal material: {material_id}")
     nx = max(1, min(4, int(nx)))
@@ -877,24 +951,16 @@ def build_crystal(material_id="si_hr", nx=1, ny=1, nz=1):
                     })
                     aid += 1
     return {
-        "name": entry["name"],
-        "material_id": material_id,
-        "space_group": entry["space_group"],
-        "source": entry["source"],
-        "provenance": entry["provenance"],
-        "notes": entry["notes"],
-        "supercell": [nx, ny, nz],
-        "cell": vectors_to_cell_params(super_vecs),
+        "name": entry["name"], "material_id": material_id, "space_group": entry["space_group"],
+        "source": entry["source"], "provenance": entry["provenance"], "notes": entry["notes"],
+        "supercell": [nx, ny, nz], "cell": vectors_to_cell_params(super_vecs),
         "lattice_vectors": [[round(float(v), 6) for v in row] for row in super_vecs],
-        "pbc": [True, True, True],
-        "atoms": atoms,
-        "interface_info": None,
+        "pbc": [True, True, True], "atoms": atoms, "interface_info": None,
         "science_note": "Geometric and kinematic X-ray diffraction model only. Atomic edits do not predict T1 or Tc changes without a cited microscopic model (no DFT).",
     }
 
 
 def edit_atoms(structure, op, atom_id=None, el="O", x=None, y=None, z=None, dx=0.0, dy=0.0, dz=0.0, height_a=2.0):
-    """Apply an atomic edit (add, remove/vacancy, substitute, move, interstitial, adatom)."""
     st = {
         **structure,
         "lattice_vectors": [list(v) for v in structure["lattice_vectors"]],
@@ -936,7 +1002,6 @@ def edit_atoms(structure, op, atom_id=None, el="O", x=None, y=None, z=None, dx=0
         if x is not None and y is not None and z is not None:
             px, py, pz = float(x), float(y), float(z)
         else:
-            # Find largest void in the unit cell via 7x7x7 fractional grid search
             coords = np.array([[a["x"], a["y"], a["z"]] for a in atoms], float) if atoms else np.zeros((0, 3))
             pbc = st["pbc"]
             shifts = [
@@ -985,7 +1050,6 @@ def edit_atoms(structure, op, atom_id=None, el="O", x=None, y=None, z=None, dx=0
 
 
 def cut_surface_slab(material_id="si_hr", h=1, k=0, l=0, layers=4, vacuum_a=10.0, repeat_xy=2):
-    """Cut a surface slab along Miller index (hkl) with specified atomic layers and vacuum."""
     if material_id not in CRYSTAL_DB:
         raise ValueError(f"Unknown crystal material: {material_id}")
     h, k, l = int(h), int(k), int(l)
@@ -1000,12 +1064,11 @@ def cut_surface_slab(material_id="si_hr", h=1, k=0, l=0, layers=4, vacuum_a=10.0
     entry = CRYSTAL_DB[material_id]
     c = entry["cell"]
     A = np.array(cell_params_to_vectors(c["a"], c["b"], c["c"], c["alpha"], c["beta"], c["gamma"]), float)
-    B = np.linalg.inv(A).T  # reciprocal lattice rows (without 2*pi)
+    B = np.linalg.inv(A).T
     n_vec = h * B[0] + k * B[1] + l * B[2]
     d_hkl = 1.0 / float(np.linalg.norm(n_vec))
     n_hat = n_vec * d_hkl
 
-    # Find two shortest linearly independent lattice vectors in the (hkl) plane
     in_plane = []
     for u in range(-3, 4):
         for v in range(-3, 4):
@@ -1024,11 +1087,10 @@ def cut_surface_slab(material_id="si_hr", h=1, k=0, l=0, layers=4, vacuum_a=10.0
     if v2 is None:
         raise ValueError(f"Could not construct in-plane basis for ({h}{k}{l})")
 
-    # Rotate into slab frame: v1 along +x, v2 in xy-plane, n_hat along +z
     e1 = v1 / np.linalg.norm(v1)
     e3 = n_hat
     e2 = np.cross(e3, e1)
-    R = np.vstack([e1, e2, e3])  # rows are new axes
+    R = np.vstack([e1, e2, e3])
 
     a1_s = (R @ v1) * repeat_xy
     a2_s = (R @ v2) * repeat_xy
@@ -1040,7 +1102,6 @@ def cut_surface_slab(material_id="si_hr", h=1, k=0, l=0, layers=4, vacuum_a=10.0
     slab_mat = np.vstack([a1_s, a2_s, a3_s])
     inv_slab_xy = np.linalg.inv(np.vstack([a1_s[:2], a2_s[:2]]))
 
-    # Sample bulk crystal over bounding range and collect atoms inside slab cell
     atoms = []
     seen = []
     for ix in range(-3, 4):
@@ -1070,27 +1131,19 @@ def cut_surface_slab(material_id="si_hr", h=1, k=0, l=0, layers=4, vacuum_a=10.0
 
     area_a2 = float(abs(a1_s[0] * a2_s[1] - a1_s[1] * a2_s[0]))
     st = {
-        "name": f"{entry['name']} ({h}{k}{l}) slab",
-        "material_id": material_id,
-        "space_group": "P 1 (slab)",
-        "source": entry["source"],
-        "provenance": "computed",
+        "name": f"{entry['name']} ({h}{k}{l}) slab", "material_id": material_id, "space_group": "P 1 (slab)",
+        "source": entry["source"], "provenance": "computed",
         "notes": f"Miller ({h}{k}{l}) surface slab, {layers} layers, d_hkl={d_hkl:.4f} A, vacuum={vacuum_a:.1f} A.",
-        "miller": [h, k, l],
-        "d_hkl_a": round(d_hkl, 4),
-        "surface_area_a2": round(area_a2, 3),
+        "miller": [h, k, l], "d_hkl_a": round(d_hkl, 4), "surface_area_a2": round(area_a2, 3),
         "cell": vectors_to_cell_params(slab_mat),
         "lattice_vectors": [[round(float(v), 6) for v in row] for row in slab_mat],
-        "pbc": [True, True, False],
-        "atoms": atoms,
-        "interface_info": None,
+        "pbc": [True, True, False], "atoms": atoms, "interface_info": None,
         "science_note": "Geometric surface cut only. Surface reconstruction, relaxation, and TLS loss are not computed (no DFT).",
     }
     return _sync_atom_coords(st)
 
 
 def build_interface(metal_id="ta_alpha", sub_id="sapphire", hkl_m=(1, 1, 0), hkl_s=(0, 0, 1), metal_layers=3, sub_layers=3, gap_a=2.3, vacuum_a=10.0):
-    """Build a coherent metal-substrate interface slab and compute lattice mismatch and epitaxial strain."""
     slab_m = cut_surface_slab(metal_id, hkl_m[0], hkl_m[1], hkl_m[2], layers=metal_layers, vacuum_a=0.0, repeat_xy=1)
     slab_s = cut_surface_slab(sub_id, hkl_s[0], hkl_s[1], hkl_s[2], layers=sub_layers, vacuum_a=0.0, repeat_xy=1)
 
@@ -1099,7 +1152,6 @@ def build_interface(metal_id="ta_alpha", sub_id="sapphire", hkl_m=(1, 1, 0), hkl
     as_ = float(np.linalg.norm(slab_s["lattice_vectors"][0]))
     bs_ = float(np.linalg.norm(slab_s["lattice_vectors"][1]))
 
-    # Find smallest integer coincidence supercell (1..3) minimizing in-plane mismatch
     best_a = min(
         ((abs(nm * am - ns * as_) / max(1e-6, ns * as_), nm, ns) for nm in range(1, 4) for ns in range(1, 4)),
         key=lambda t: (round(t[0], 4), t[1] + t[2]),
@@ -1111,14 +1163,12 @@ def build_interface(metal_id="ta_alpha", sub_id="sapphire", hkl_m=(1, 1, 0), hkl
     _, n_ma, n_sa = best_a
     _, n_mb, n_sb = best_b
 
-    # Signed mismatch (metal - substrate) / substrate and coherent epitaxial strain on metal
     mismatch_a_pct = ((n_ma * am - n_sa * as_) / (n_sa * as_)) * 100.0
     mismatch_b_pct = ((n_mb * bm - n_sb * bs_) / (n_sb * bs_)) * 100.0
     strain_a_pct = ((n_sa * as_ - n_ma * am) / (n_ma * am)) * 100.0
     strain_b_pct = ((n_sb * bs_ - n_mb * bm) / (n_mb * bm)) * 100.0
     mean_abs_mismatch_pct = 0.5 * (abs(mismatch_a_pct) + abs(mismatch_b_pct))
 
-    # Build substrate supercell (unstrained reference)
     s_v1 = np.array(slab_s["lattice_vectors"][0], float) * n_sa
     s_v2 = np.array(slab_s["lattice_vectors"][1], float) * n_sb
     sub_atoms = []
@@ -1131,7 +1181,6 @@ def build_interface(metal_id="ta_alpha", sub_id="sapphire", hkl_m=(1, 1, 0), hkl
                 sub_z_max = max(sub_z_max, pz)
                 sub_atoms.append({"el": at["el"], "x": px, "y": py, "z": pz, "tag": "substrate"})
 
-    # Map metal supercell fractional (u, v) coherently onto substrate supercell (s_v1, s_v2)
     m_v1_u = np.array(slab_m["lattice_vectors"][0], float)
     m_v2_u = np.array(slab_m["lattice_vectors"][1], float)
     inv_m_xy = np.linalg.inv(np.vstack([m_v1_u[:2], m_v2_u[:2]]))
@@ -1158,27 +1207,22 @@ def build_interface(metal_id="ta_alpha", sub_id="sapphire", hkl_m=(1, 1, 0), hkl
 
     st = {
         "name": f"{CRYSTAL_DB[metal_id]['name']} ({''.join(map(str, hkl_m))}) / {CRYSTAL_DB[sub_id]['name']} ({''.join(map(str, hkl_s))})",
-        "material_id": f"{metal_id}_on_{sub_id}",
-        "space_group": "P 1 (interface)",
+        "material_id": f"{metal_id}_on_{sub_id}", "space_group": "P 1 (interface)",
         "source": f"{CRYSTAL_DB[metal_id]['source']}; {CRYSTAL_DB[sub_id]['source']}",
         "provenance": "computed",
         "notes": f"Coherent metal-on-substrate interface with {gap_a:.2f} A interfacial gap; metal strained to substrate.",
         "cell": vectors_to_cell_params(iface_mat),
         "lattice_vectors": [[round(float(v), 6) for v in row] for row in iface_mat],
-        "pbc": [True, True, False],
-        "atoms": combined,
+        "pbc": [True, True, False], "atoms": combined,
         "interface_info": {
             "metal_id": metal_id, "sub_id": sub_id,
             "hkl_metal": list(hkl_m), "hkl_sub": list(hkl_s),
             "coincidence_a": f"{n_ma}x metal : {n_sa}x sub",
             "coincidence_b": f"{n_mb}x metal : {n_sb}x sub",
-            "mismatch_a_pct": round(mismatch_a_pct, 2),
-            "mismatch_b_pct": round(mismatch_b_pct, 2),
+            "mismatch_a_pct": round(mismatch_a_pct, 2), "mismatch_b_pct": round(mismatch_b_pct, 2),
             "mean_abs_mismatch_pct": round(mean_abs_mismatch_pct, 2),
-            "strain_a_pct": round(strain_a_pct, 2),
-            "strain_b_pct": round(strain_b_pct, 2),
-            "gap_a": round(float(gap_a), 2),
-            "provenance": "computed",
+            "strain_a_pct": round(strain_a_pct, 2), "strain_b_pct": round(strain_b_pct, 2),
+            "gap_a": round(float(gap_a), 2), "provenance": "computed",
         },
         "science_note": "Geometric coherent interface mismatch and biaxial strain only. Does not model interfacial reconstruction, oxide chemistry, or T1/Tc shifts (no DFT).",
     }
@@ -1186,7 +1230,6 @@ def build_interface(metal_id="ta_alpha", sub_id="sapphire", hkl_m=(1, 1, 0), hkl
 
 
 def analyze_structure(structure):
-    """Compute nearest-neighbor bond lengths, coordination number, density, and bond list."""
     mat = np.array(structure["lattice_vectors"], float)
     vol_a3 = abs(float(np.linalg.det(mat)))
     atoms = structure["atoms"]
@@ -1194,10 +1237,7 @@ def analyze_structure(structure):
     pbc = structure.get("pbc", [True, True, True])
 
     total_mass_amu = sum(ELEMENTS_DATA.get(a["el"], {"mass": 28.0})["mass"] for a in atoms)
-    # 1 amu / A^3 = 1.6605390666 g / cm^3
     density_g_cm3 = (total_mass_amu / max(1e-9, vol_a3)) * 1.6605390666 if n_atoms > 0 else 0.0
-
-    # Composition formula
     comp = Counter(a["el"] for a in atoms)
     formula = "".join(f"{el}{cnt if cnt > 1 else ''}" for el, cnt in sorted(comp.items()))
 
@@ -1218,7 +1258,6 @@ def analyze_structure(structure):
         for iz in ([-1, 0, 1] if pbc[2] else [0])
     ]
 
-    # Collect pairwise distances including periodic images (up to 4.2 A cutoff for speed)
     pair_dists = [[] for _ in range(n_atoms)]
     for sh in shifts:
         is_zero = float(np.linalg.norm(sh)) < 1e-9
@@ -1230,13 +1269,7 @@ def analyze_structure(structure):
         for i, j in zip(ii.tolist(), jj.tolist()):
             pair_dists[i].append((j, float(dmat[i, j]), is_zero))
 
-    # First-shell nearest-neighbor shell per atom using 1.10 * d_min_i
-    # (Cleanly separates bcc 1st shell from 2nd shell at 1.1547*d1, and captures both Al-O shells in Al2O3 at 1.063*d1)
-    cn_list = []
-    cn_by_sp = {}
-    nn_dists = []
-    bonds_seen = set()
-    bonds = []
+    cn_list, cn_by_sp, nn_dists, bonds_seen, bonds = [], {}, [], set(), []
     for i in range(n_atoms):
         if not pair_dists[i]:
             cn_list.append(0)
@@ -1256,53 +1289,44 @@ def analyze_structure(structure):
 
     cn_species_avg = {sp: round(float(np.mean(vals)), 2) for sp, vals in sorted(cn_by_sp.items())}
     return {
-        "n_atoms": n_atoms,
-        "formula": formula,
-        "composition": dict(comp),
-        "volume_a3": round(vol_a3, 3),
-        "density_g_cm3": round(density_g_cm3, 3),
+        "n_atoms": n_atoms, "formula": formula, "composition": dict(comp),
+        "volume_a3": round(vol_a3, 3), "density_g_cm3": round(density_g_cm3, 3),
         "nn_min_a": round(float(min(nn_dists)), 4) if nn_dists else 0.0,
         "nn_mean_a": round(float(np.mean(nn_dists)), 4) if nn_dists else 0.0,
         "nn_max_a": round(float(max(nn_dists)), 4) if nn_dists else 0.0,
         "coordination_mean": round(float(np.mean(cn_list)), 2) if cn_list else 0.0,
-        "coordination_by_species": cn_species_avg,
-        "bonds": bonds[:1200],
-        "provenance": "computed",
+        "coordination_by_species": cn_species_avg, "bonds": bonds[:1200], "provenance": "computed",
     }
 
 
-def _atomic_form_factor(el, s_inv_a):
-    """Cromer-Mann X-ray atomic form factor f(s) where s = sin(theta) / lambda (1/A)."""
+def _atomic_form_factor_vec(el, s2_arr):
+    """Vectorized Cromer-Mann X-ray atomic form factor f(s) for array of s^2 values."""
     info = ELEMENTS_DATA.get(el)
     if not info:
-        return 14.0 * math.exp(-1.5 * s_inv_a * s_inv_a)
+        return 14.0 * np.exp(-1.5 * s2_arr)
     a1, b1, a2, b2, a3, b3, a4, b4, c = info["cm"]
-    s2 = s_inv_a * s_inv_a
     return (
-        a1 * math.exp(-b1 * s2)
-        + a2 * math.exp(-b2 * s2)
-        + a3 * math.exp(-b3 * s2)
-        + a4 * math.exp(-b4 * s2)
+        a1 * np.exp(-b1 * s2_arr)
+        + a2 * np.exp(-b2 * s2_arr)
+        + a3 * np.exp(-b3 * s2_arr)
+        + a4 * np.exp(-b4 * s2_arr)
         + c
     )
 
 
 def simulate_powder_xrd(structure, wavelength_a=1.540598, two_theta_min=10.0, two_theta_max=90.0, fwhm_deg=0.45):
-    """Simulate kinematic powder XRD pattern (Cu K-alpha default) using Cromer-Mann form factors.
-    Systematic absences (e.g., Si (222) in diamond cubic) emerge directly from F_hkl.
-    """
+    """Vectorized kinematic powder XRD pattern (Cu K-alpha default) using Cromer-Mann form factors."""
     mat = np.array(structure["lattice_vectors"], float)
     atoms = structure["atoms"]
     if not atoms or abs(float(np.linalg.det(mat))) < 1e-6:
         return {"wavelength_a": wavelength_a, "radiation": "Cu K-alpha", "two_theta": [], "intensity": [], "peaks": [], "provenance": "computed"}
 
-    B = np.linalg.inv(mat).T  # reciprocal lattice rows (|G| = 1/d)
+    B = np.linalg.inv(mat).T
     s_max = math.sin(math.radians(two_theta_max / 2.0)) / wavelength_a
     s_min = math.sin(math.radians(two_theta_min / 2.0)) / wavelength_a
     g_max = 2.0 * s_max
     g_min = 2.0 * s_min
 
-    # Max Miller bounds along each reciprocal axis
     a_len = float(np.linalg.norm(mat[0]))
     b_len = float(np.linalg.norm(mat[1]))
     c_len = float(np.linalg.norm(mat[2]))
@@ -1310,49 +1334,60 @@ def simulate_powder_xrd(structure, wavelength_a=1.540598, two_theta_min=10.0, tw
     k_max = min(10, max(1, int(math.ceil(g_max * b_len))))
     l_max = min(10, max(1, int(math.ceil(g_max * c_len))))
 
+    grid_hkl = np.mgrid[-h_max:h_max + 1, -k_max:k_max + 1, -l_max:l_max + 1].reshape(3, -1).T
+    grid_hkl = grid_hkl[np.any(grid_hkl != 0, axis=1)]
+
+    G_vecs = grid_hkl @ B
+    g_norms = np.linalg.norm(G_vecs, axis=1)
+    mask = (g_norms >= g_min) & (g_norms <= g_max)
+    grid_hkl = grid_hkl[mask]
+    g_norms = g_norms[mask]
+
+    if len(grid_hkl) == 0:
+        return {"wavelength_a": wavelength_a, "radiation": "Cu K-alpha", "two_theta": [], "intensity": [], "peaks": [], "provenance": "computed"}
+
+    sin_th = 0.5 * wavelength_a * g_norms
+    valid = (sin_th > 0.0) & (sin_th < 1.0)
+    grid_hkl, g_norms, sin_th = grid_hkl[valid], g_norms[valid], sin_th[valid]
+
+    th = np.arcsin(sin_th)
+    two_th = np.degrees(2.0 * th)
+    ang_mask = (two_th >= two_theta_min) & (two_th <= two_theta_max)
+    grid_hkl, g_norms, sin_th, th, two_th = grid_hkl[ang_mask], g_norms[ang_mask], sin_th[ang_mask], th[ang_mask], two_th[ang_mask]
+
+    s2 = (sin_th / wavelength_a) ** 2
     fracs = np.array([[a["fx"], a["fy"], a["fz"]] for a in atoms], float)
     species = [a["el"] for a in atoms]
     unique_sp = sorted(set(species))
-    sp_masks = {sp: np.array([s == sp for s in species], bool) for sp in unique_sp}
 
-    raw_peaks = []
-    for h in range(-h_max, h_max + 1):
-        for k in range(-k_max, k_max + 1):
-            for l in range(-l_max, l_max + 1):
-                if h == 0 and k == 0 and l == 0:
-                    continue
-                G = h * B[0] + k * B[1] + l * B[2]
-                g_norm = float(np.linalg.norm(G))
-                if g_norm < g_min or g_norm > g_max:
-                    continue
-                sin_th = 0.5 * wavelength_a * g_norm
-                if sin_th >= 1.0 or sin_th <= 0.0:
-                    continue
-                th = math.asin(sin_th)
-                two_th = math.degrees(2.0 * th)
-                if two_th < two_theta_min or two_th > two_theta_max:
-                    continue
-                s = sin_th / wavelength_a
-                phases = np.exp(2j * math.pi * (h * fracs[:, 0] + k * fracs[:, 1] + l * fracs[:, 2]))
-                f_hkl = 0j
-                for sp in unique_sp:
-                    f_hkl += _atomic_form_factor(sp, s) * np.sum(phases[sp_masks[sp]])
-                f2 = float(abs(f_hkl) ** 2)
-                if f2 < 1e-3:
-                    continue
-                cos_2th = math.cos(2.0 * th)
-                lp = (1.0 + cos_2th * cos_2th) / max(1e-9, (sin_th * sin_th) * math.cos(th))
-                raw_peaks.append((two_th, f2 * lp, 1.0 / g_norm, (h, k, l)))
+    f_hkl = np.zeros(len(grid_hkl), dtype=np.complex128)
+    for sp in unique_sp:
+        sp_fracs = fracs[[s == sp for s in species]]
+        ff = _atomic_form_factor_vec(sp, s2)
+        f_hkl += ff * np.sum(np.exp(2j * math.pi * (grid_hkl @ sp_fracs.T)), axis=1)
 
-    raw_peaks.sort(key=lambda p: p[0])
+    f2 = np.abs(f_hkl) ** 2
+    keep = f2 >= 1e-3
+    if not np.any(keep):
+        return {"wavelength_a": wavelength_a, "radiation": "Cu K-alpha", "two_theta": [], "intensity": [], "peaks": [], "provenance": "computed"}
+
+    two_th, th, sin_th, g_norms, f2, grid_hkl = two_th[keep], th[keep], sin_th[keep], g_norms[keep], f2[keep], grid_hkl[keep]
+    cos_2th = np.cos(2.0 * th)
+    lp = (1.0 + cos_2th * cos_2th) / np.maximum(1e-9, (sin_th * sin_th) * np.cos(th))
+    intens = f2 * lp
+    d_sp = 1.0 / g_norms
+
+    order = np.argsort(two_th)
     merged = []
-    for two_th, inten, d_sp, hkl in raw_peaks:
-        if merged and abs(two_th - merged[-1]["two_theta"]) < 0.06:
-            merged[-1]["raw_i"] += inten
+    for idx in order.tolist():
+        tt, iv, dv = float(two_th[idx]), float(intens[idx]), float(d_sp[idx])
+        hkl = (int(grid_hkl[idx, 0]), int(grid_hkl[idx, 1]), int(grid_hkl[idx, 2]))
+        if merged and abs(tt - merged[-1]["two_theta"]) < 0.06:
+            merged[-1]["raw_i"] += iv
             merged[-1]["mult"] += 1
             merged[-1]["hkls"].append(hkl)
         else:
-            merged.append({"two_theta": two_th, "raw_i": inten, "d_a": d_sp, "mult": 1, "hkls": [hkl]})
+            merged.append({"two_theta": tt, "raw_i": iv, "d_a": dv, "mult": 1, "hkls": [hkl]})
 
     max_i = max((m["raw_i"] for m in merged), default=1.0)
     peaks = []
@@ -1360,19 +1395,14 @@ def simulate_powder_xrd(structure, wavelength_a=1.540598, two_theta_min=10.0, tw
         rel_i = 100.0 * m["raw_i"] / max(1e-12, max_i)
         if rel_i < 0.5:
             continue
-        # Pick canonical positive descending representative (h >= k >= l >= 0) if present
         hkls_pos = [t for t in m["hkls"] if t[0] >= 0 and t[1] >= 0 and t[2] >= 0]
         rep = sorted(hkls_pos or m["hkls"], key=lambda t: (t[0] < t[1], t[1] < t[2], -t[0], -t[1], -t[2]))[0]
         peaks.append({
-            "two_theta": round(m["two_theta"], 2),
-            "intensity": round(rel_i, 2),
-            "d_a": round(m["d_a"], 4),
-            "hkl": list(rep),
-            "label": f"({rep[0]}{rep[1]}{rep[2]})",
-            "multiplicity": m["mult"],
+            "two_theta": round(m["two_theta"], 2), "intensity": round(rel_i, 2),
+            "d_a": round(m["d_a"], 4), "hkl": list(rep),
+            "label": f"({rep[0]}{rep[1]}{rep[2]})", "multiplicity": m["mult"],
         })
 
-    # Synthesize Gaussian-broadened powder pattern
     grid = np.linspace(two_theta_min, two_theta_max, 401)
     sigma = max(0.08, fwhm_deg / 2.35482)
     profile = np.zeros_like(grid)
@@ -1384,15 +1414,12 @@ def simulate_powder_xrd(structure, wavelength_a=1.540598, two_theta_min=10.0, tw
     return {
         "wavelength_a": wavelength_a,
         "radiation": "Cu K-alpha (1.5406 A)" if abs(wavelength_a - 1.5406) < 0.01 else f"lambda={wavelength_a:.4f} A",
-        "two_theta": [round(float(x), 2) for x in grid],
-        "intensity": [round(float(y), 2) for y in profile],
-        "peaks": peaks[:40],
-        "provenance": "computed",
+        "two_theta": np.round(grid, 2).tolist(), "intensity": np.round(profile, 2).tolist(),
+        "peaks": peaks[:40], "provenance": "computed",
     }
 
 
 def export_xyz(structure):
-    """Export structure to Extended XYZ format preserving lattice vectors and every atom."""
     vecs = structure["lattice_vectors"]
     flat = " ".join(f"{v:.6f}" for row in vecs for v in row)
     pbc_s = " ".join("T" if p else "F" for p in structure.get("pbc", [True, True, True]))
@@ -1406,7 +1433,6 @@ def export_xyz(structure):
 
 
 def import_xyz(text, name="Imported XYZ"):
-    """Import Extended XYZ or standard XYZ text into a QAP crystal structure."""
     lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
     if len(lines) < 3:
         raise ValueError("XYZ file too short")
@@ -1421,10 +1447,7 @@ def import_xyz(text, name="Imported XYZ"):
     m_lat = re.search(r'Lattice="([^"]+)"', header)
     if m_lat:
         vals = [float(v) for v in m_lat.group(1).split()]
-        if len(vals) == 9:
-            vecs = [vals[0:3], vals[3:6], vals[6:9]]
-        else:
-            vecs = cell_params_to_vectors(10.0, 10.0, 10.0)
+        vecs = [vals[0:3], vals[3:6], vals[6:9]] if len(vals) == 9 else cell_params_to_vectors(10.0, 10.0, 10.0)
     else:
         xs = [a["x"] for a in atoms] or [0.0]
         ys = [a["y"] for a in atoms] or [0.0]
@@ -1442,10 +1465,8 @@ def import_xyz(text, name="Imported XYZ"):
 
 
 def export_poscar(structure):
-    """Export structure to VASP 5 POSCAR format (Cartesian coordinates)."""
     vecs = structure["lattice_vectors"]
-    species_order = []
-    by_sp = {}
+    species_order, by_sp = [], {}
     for a in structure["atoms"]:
         sp = a["el"]
         if sp not in by_sp:
@@ -1465,7 +1486,6 @@ def export_poscar(structure):
 
 
 def import_poscar(text, name="Imported POSCAR"):
-    """Import VASP 5 POSCAR (Direct or Cartesian) into a QAP crystal structure."""
     lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
     if len(lines) < 8:
         raise ValueError("POSCAR file too short")
@@ -1478,10 +1498,9 @@ def import_poscar(text, name="Imported POSCAR"):
     if len(sp_tokens) != len(counts):
         raise ValueError("POSCAR species/count mismatch")
     idx = 7
-    if lines[idx].lower().startswith("s"):  # Selective dynamics
+    if lines[idx].lower().startswith("s"):
         idx += 1
-    coord_mode = lines[idx].lower()
-    is_direct = coord_mode.startswith("d")
+    is_direct = lines[idx].lower().startswith("d")
     idx += 1
     atoms = []
     for sp, cnt in zip(sp_tokens, counts):
@@ -1504,24 +1523,14 @@ def import_poscar(text, name="Imported POSCAR"):
 
 
 def export_cif(structure):
-    """Export structure to standard CIF 1.1 (P 1 explicit coordinates so edits round-trip cleanly)."""
     c = structure["cell"]
     lines = [
         f"data_{re.sub(r'[^A-Za-z0-9_]', '_', structure.get('material_id', 'qap_crystal'))}",
-        f"_cell_length_a    {c['a']:.6f}",
-        f"_cell_length_b    {c['b']:.6f}",
-        f"_cell_length_c    {c['c']:.6f}",
-        f"_cell_angle_alpha {c['alpha']:.4f}",
-        f"_cell_angle_beta  {c['beta']:.4f}",
-        f"_cell_angle_gamma {c['gamma']:.4f}",
-        "_symmetry_space_group_name_H-M 'P 1'",
-        "_symmetry_Int_Tables_number 1",
-        "loop_",
-        "  _atom_site_label",
-        "  _atom_site_type_symbol",
-        "  _atom_site_fract_x",
-        "  _atom_site_fract_y",
-        "  _atom_site_fract_z",
+        f"_cell_length_a    {c['a']:.6f}", f"_cell_length_b    {c['b']:.6f}", f"_cell_length_c    {c['c']:.6f}",
+        f"_cell_angle_alpha {c['alpha']:.4f}", f"_cell_angle_beta  {c['beta']:.4f}", f"_cell_angle_gamma {c['gamma']:.4f}",
+        "_symmetry_space_group_name_H-M 'P 1'", "_symmetry_Int_Tables_number 1",
+        "loop_", "  _atom_site_label", "  _atom_site_type_symbol",
+        "  _atom_site_fract_x", "  _atom_site_fract_y", "  _atom_site_fract_z",
     ]
     for i, a in enumerate(structure["atoms"]):
         lines.append(f"  {a['el']}{i + 1:<4d} {a['el']:<4s} {a['fx']:10.6f} {a['fy']:10.6f} {a['fz']:10.6f}")
@@ -1529,7 +1538,6 @@ def export_cif(structure):
 
 
 def import_cif(text, name="Imported CIF"):
-    """Import a CIF file (cell parameters + _atom_site loop) into a QAP crystal structure."""
     def _parse_num(s):
         return float(re.sub(r"\([^)]*\)", "", s))
 
@@ -1546,10 +1554,7 @@ def import_cif(text, name="Imported CIF"):
 
     vecs = cell_params_to_vectors(cell["a"], cell["b"], cell["c"], cell["alpha"], cell["beta"], cell["gamma"])
     mat = np.array(vecs, float)
-
-    # Parse _atom_site loop
-    atoms = []
-    i = 0
+    atoms, i = [], 0
     while i < len(lines):
         if lines[i].lower() == "loop_":
             i += 1
@@ -1558,9 +1563,7 @@ def import_cif(text, name="Imported CIF"):
                 cols.append(lines[i].split()[0])
                 i += 1
             if "_atom_site_fract_x" in cols and "_atom_site_fract_y" in cols and "_atom_site_fract_z" in cols:
-                ix = cols.index("_atom_site_fract_x")
-                iy = cols.index("_atom_site_fract_y")
-                iz = cols.index("_atom_site_fract_z")
+                ix, iy, iz = cols.index("_atom_site_fract_x"), cols.index("_atom_site_fract_y"), cols.index("_atom_site_fract_z")
                 isp = cols.index("_atom_site_type_symbol") if "_atom_site_type_symbol" in cols else cols.index("_atom_site_label")
                 while i < len(lines) and lines[i] and not lines[i].startswith("_") and not lines[i].lower().startswith("loop_") and not lines[i].startswith("#"):
                     parts = lines[i].split()
@@ -1588,11 +1591,8 @@ def import_cif(text, name="Imported CIF"):
 # ============================================================================
 S2 = 1.0 / math.sqrt(2.0)
 FIXED = {
-    "h": [[S2, S2], [S2, -S2]],
-    "x": [[0, 1], [1, 0]],
-    "y": [[0, -1j], [1j, 0]],
-    "z": [[1, 0], [0, -1]],
-    "s": [[1, 0], [0, 1j]],
+    "h": [[S2, S2], [S2, -S2]], "x": [[0, 1], [1, 0]], "y": [[0, -1j], [1j, 0]],
+    "z": [[1, 0], [0, -1]], "s": [[1, 0], [0, 1j]],
     "t": [[1, 0], [0, np.exp(1j * math.pi / 4)]],
     "sx": [[0.5 + 0.5j, 0.5 - 0.5j], [0.5 - 0.5j, 0.5 + 0.5j]],
 }
@@ -1644,7 +1644,7 @@ def expand(name, qs, angle):
     if name == "rzz":
         a, b = qs
         return [g("cx", a, b), g("rz", b, a=angle), g("cx", a, b)]
-    a, b, t = qs  # ccx
+    a, b, t = qs
     T, D, C = (lambda q: g("t", q)), (lambda q: g("rz", q, a=-math.pi / 4)), (lambda x, y: g("cx", x, y))
     return [g("h", t), C(b, t), D(t), C(a, t), T(t), C(b, t), D(t), C(a, t), T(b), T(t),
             g("h", t), C(a, b), T(a), D(b), C(a, b)]
@@ -1731,7 +1731,6 @@ def apply(psi, n, name, qs, angle=None):
 
 
 def _apply_2q_rho(rho, n, name, qs):
-    """Exact vectorized U @ rho @ U^dagger for cx, cz, swap (30-50x faster than column loops)."""
     a, b = qs
     t = np.moveaxis(rho.reshape([2] * (2 * n)), [a, b, n + a, n + b], [0, 1, 2, 3]).copy()
     if name == "cx":
@@ -1740,7 +1739,7 @@ def _apply_2q_rho(rho, n, name, qs):
     elif name == "cz":
         t[1, 1] *= -1
         t[:, :, 1, 1] *= -1
-    else:  # swap
+    else:
         t = t.swapaxes(0, 1).swapaxes(2, 3).copy()
     return np.moveaxis(t, [0, 1, 2, 3], [a, b, n + a, n + b]).reshape(1 << n, 1 << n)
 
@@ -1758,7 +1757,6 @@ def apply_zz(state_or_rho, n, a, b, theta, is_density=False):
 
 
 def _probs_to_p1(probs, n):
-    """Exact per-qubit P(|1>) marginals from a 2^n probability vector."""
     t = probs.reshape([2] * n)
     return [round(float(np.sum(np.take(t, 1, axis=q))), 4) for q in range(n)]
 
@@ -1989,7 +1987,6 @@ def _reduced_rho(rho_tensor, n, keep_qubits):
 
 
 def format_ket(psi, n, max_terms=6):
-    """Human-readable quantum state ket formula, e.g. '0.71|00> + 0.71|11>'."""
     terms = []
     order = np.argsort(np.abs(psi) ** 2)[::-1]
     for idx in order[:max_terms]:
@@ -2020,7 +2017,6 @@ _PAULI_PAIRS = [[np.kron(pa, pb) for pb in _PAULI_3] for pa in _PAULI_3]
 
 
 def _concurrence_2q(rab):
-    """Exact Wootters concurrence C(rho_ab) in [0, 1] for any 2-qubit density matrix."""
     r_tilde = _SY_SY @ rab.conj() @ _SY_SY
     evals = np.linalg.eigvals(rab @ r_tilde)
     s = np.sort(np.sqrt(np.clip(np.real(evals), 0.0, None)))[::-1]
@@ -2028,7 +2024,6 @@ def _concurrence_2q(rab):
 
 
 def _chsh_2q(rab):
-    """Exact Horodecki CHSH Bell inequality parameter S_max in [0, 2*sqrt(2)]. S > 2 proves Bell nonlocality."""
     t_mat = np.zeros((3, 3), dtype=float)
     for i in range(3):
         for j in range(3):
@@ -2084,7 +2079,6 @@ def analyze_state(rho, psi_ideal, n, readout_err=0.0):
 
 
 def _reduced_rho_2q_psi(psi_t, n, a, b):
-    """Exact 4x4 reduced density matrix rho_ab from a pure n-qubit statevector."""
     axes = [a, b] + [i for i in range(n) if i != a and i != b]
     mat = np.transpose(psi_t, axes).reshape(4, -1)
     return mat @ mat.conj().T
@@ -2108,7 +2102,6 @@ def analyze_statevector_fast(psi, n, time_ns=0.0, t1=120.0, t2=95.0, p2q=0.008, 
         s1.append(float(-(lp * math.log2(lp) + lm * math.log2(lm))))
     ent, max_ent, max_conc, max_chsh = [], 0.0, 0.0, 0.0
     ent_qs = [i for i, sv in enumerate(s1) if sv > 0.06]
-    # Exact 2-qubit RDM mutual information, Wootters concurrence, and Horodecki CHSH
     for idx_i in range(len(ent_qs)):
         a = ent_qs[idx_i]
         for idx_j in range(idx_i + 1, len(ent_qs)):
@@ -2122,7 +2115,6 @@ def analyze_statevector_fast(psi, n, time_ns=0.0, t1=120.0, t2=95.0, p2q=0.008, 
                 max_ent = max(max_ent, mi)
                 max_conc = max(max_conc, conc)
                 max_chsh = max(max_chsh, chsh)
-    # Cap displayed links on dense GHZ states to strongest 16 pairs for clean 3D rendering
     if len(ent) > 16:
         ent.sort(key=lambda x: (-x[3], -x[2]))
         ent = ent[:16]
@@ -2136,16 +2128,10 @@ def analyze_statevector_fast(psi, n, time_ns=0.0, t1=120.0, t2=95.0, p2q=0.008, 
         pur_val = round(max(0.0, min(1.0, est_fid ** 1.4)), 4)
         is_est = True
     return {
-        "top": top,
-        "bloch": bloch,
-        "fidelity": fid_val,
-        "purity": pur_val,
-        "is_estimate": is_est,
-        "entropy": round(sum(s1) / max(1, n), 3),
-        "entanglement": ent,
-        "max_entanglement": round(min(1.0, max_ent), 3),
-        "max_concurrence": round(max_conc, 3),
-        "max_chsh": round(max_chsh, 2),
+        "top": top, "bloch": bloch, "fidelity": fid_val, "purity": pur_val,
+        "is_estimate": is_est, "entropy": round(sum(s1) / max(1, n), 3),
+        "entanglement": ent, "max_entanglement": round(min(1.0, max_ent), 3),
+        "max_concurrence": round(max_conc, 3), "max_chsh": round(max_chsh, 2),
         "time_ns": round(time_ns, 1),
     }
 
@@ -2207,7 +2193,6 @@ def _mps_1q(mps, q, u):
 
 
 def _mps_canonicalize(mps, q):
-    """Left-orthogonalise sites < q and right-orthogonalise sites > q+1."""
     for i in range(q):
         l, d, r = mps[i].shape
         Q, R = np.linalg.qr(mps[i].reshape(l * d, r))
@@ -2255,16 +2240,15 @@ def _mps_bloch_and_sample(mps, n, shots=256, seed=None):
     R[n] = np.ones((1, 1), complex)
     for i in range(n - 1, -1, -1):
         A = mps[i]
-        # O(chi^3) contraction instead of naive O(chi^4) einsum
-        T = np.tensordot(A, R[i + 1], axes=([2], [0]))  # (l, j, k)
-        R[i] = np.tensordot(T, A.conj(), axes=([1, 2], [1, 2]))  # (l, m)
+        T = np.tensordot(A, R[i + 1], axes=([2], [0]))
+        R[i] = np.tensordot(T, A.conj(), axes=([1, 2], [1, 2]))
     L = np.ones((1, 1), complex)
     bloch = []
     for i in range(n):
         A = mps[i]
-        LA = np.tensordot(L, A, axes=([0], [0]))  # (m, j, r)
-        LAR = np.tensordot(LA, R[i + 1], axes=([2], [0]))  # (m, j, k)
-        rho1 = np.tensordot(LAR, A.conj(), axes=([0, 2], [0, 2]))  # (j, i)
+        LA = np.tensordot(L, A, axes=([0], [0]))
+        LAR = np.tensordot(LA, R[i + 1], axes=([2], [0]))
+        rho1 = np.tensordot(LAR, A.conj(), axes=([0, 2], [0, 2]))
         tr = np.real(np.trace(rho1))
         if tr > 1e-12:
             rho1 /= tr
@@ -2273,8 +2257,7 @@ def _mps_bloch_and_sample(mps, n, shots=256, seed=None):
             round(float(2.0 * np.imag(rho1[1, 0])), 4),
             round(float(np.real(rho1[0, 0] - rho1[1, 1])), 4),
         ])
-        L = np.tensordot(LA, A.conj(), axes=([0, 1], [0, 1]))  # (r, k)
-    # Vectorized batched sampling across all shots simultaneously
+        L = np.tensordot(LA, A.conj(), axes=([0, 1], [0, 1]))
     rng = np.random.default_rng(seed)
     V = np.ones((shots, 1), complex)
     bits = np.empty((shots, n), dtype=np.uint8)
@@ -2351,7 +2334,6 @@ def stab_simulate(n, gates, shots=512, seed=None, return_p1=False):
             tab[:, n + c] ^= tab[:, t]
             tab[:, n + t] ^= tab[:, c]
         elif nm == "sx":
-            # sqrt(X) = H S H up to global phase (Clifford)
             q = qs[0]
             tab[:, 2 * n] ^= tab[:, q] & tab[:, n + q]
             tab[:, [q, n + q]] = tab[:, [n + q, q]]
@@ -2368,7 +2350,6 @@ def stab_simulate(n, gates, shots=512, seed=None, return_p1=False):
         else:
             raise ValueError(f"stabilizer only supports Clifford gates (got {nm})")
 
-    # Vectorized multi-shot sampling: Pauli X/Z tableau is identical across all shots; only phases vary.
     rng = np.random.default_rng(seed)
     n_shots = max(1, min(int(shots), 4096))
     xz = tab[:, :2 * n].copy()
@@ -2425,7 +2406,7 @@ def stab_simulate(n, gates, shots=512, seed=None, return_p1=False):
 
 
 def _default_device_alpha_mhz():
-    return float(compute_material_stack(MaterialSpec())["alpha_mhz"])
+    return float(_cached_material_stack(MaterialSpec())["alpha_mhz"])
 
 
 def pulse_step(ox, oy, dt, alpha_mhz=None):
@@ -2441,10 +2422,6 @@ def pulse_step(ox, oy, dt, alpha_mhz=None):
 
 
 def score_pulse(wave, dt, alpha_mhz=None):
-    """Return (average_gate_fidelity, leakage) for a 1-qubit X pulse on a 3-level transmon.
-    Uses standard leaky average gate fidelity F_avg = (Tr(M^dag M) + |Tr(X^dag M)|^2) / 6
-    on the computational subspace M = U[:2, :2].
-    """
     a_mhz = _default_device_alpha_mhz() if alpha_mhz is None else float(alpha_mhz)
     u = np.eye(3, dtype=complex)
     for ox, oy in wave:
@@ -2473,12 +2450,8 @@ def drag(duration=20.0, beta=None, steps=80, alpha_mhz=None):
     wave = [[float(env[i]), float(beta * deriv[i])] for i in range(steps)]
     fid, leak = score_pulse(wave, dt, alpha_mhz=a_mhz)
     return {
-        "wave": wave,
-        "fidelity": fid,
-        "avg_gate_fidelity": fid,
-        "leakage": leak,
-        "alpha_mhz": round(a_mhz, 1),
-        "beta_ns": round(float(beta), 4),
+        "wave": wave, "fidelity": fid, "avg_gate_fidelity": fid, "leakage": leak,
+        "alpha_mhz": round(a_mhz, 1), "beta_ns": round(float(beta), 4),
         "metric": "average_gate_fidelity",
     }
 
@@ -2495,11 +2468,8 @@ def grape(duration=20.0, steps=40, iters=60, alpha_mhz=None):
         if f - 2.0 * l > best_fid - 2.0 * best_leak:
             wave, best_fid, best_leak = cand, f, l
     return {
-        "wave": wave.tolist(),
-        "fidelity": best_fid,
-        "avg_gate_fidelity": best_fid,
-        "leakage": best_leak,
-        "alpha_mhz": round(a_mhz, 1),
+        "wave": wave.tolist(), "fidelity": best_fid, "avg_gate_fidelity": best_fid,
+        "leakage": best_leak, "alpha_mhz": round(a_mhz, 1),
         "metric": "average_gate_fidelity",
     }
 
@@ -2528,19 +2498,14 @@ def surface_sweep(distances=(3, 5, 7), shots=1500):
     if stim is None or pymatching is None:
         raise RuntimeError("stim and pymatching are required for surface code simulation.")
     ps = [0.002, 0.004, 0.006, 0.008, 0.010, 0.012, 0.015]
-    curves = {}
-    errors = {}
+    curves, errors = {}, {}
     for d in distances:
         rates, errs = [], []
         for p in ps:
             circuit = stim.Circuit.generated(
-                "surface_code:rotated_memory_z",
-                rounds=d,
-                distance=d,
-                after_clifford_depolarization=p,
-                after_reset_flip_probability=p,
-                before_measure_flip_probability=p,
-                before_round_data_depolarization=p,
+                "surface_code:rotated_memory_z", rounds=d, distance=d,
+                after_clifford_depolarization=p, after_reset_flip_probability=p,
+                before_measure_flip_probability=p, before_round_data_depolarization=p,
             )
             dem = circuit.detector_error_model(decompose_errors=True)
             matcher = pymatching.Matching.from_detector_error_model(dem)
@@ -2555,353 +2520,392 @@ def surface_sweep(distances=(3, 5, 7), shots=1500):
         curves[f"d={d}"] = rates
         errors[f"d={d}"] = errs
     res = {
-        "p": ps,
-        "curves": curves,
-        "errors": errors,
-        "distances": list(distances),
-        "shots": int(shots),
-        "engine": "Stim + PyMatching (rotated_memory_z, circuit-level noise)",
+        "p": ps, "curves": curves, "errors": errors, "distances": list(distances),
+        "shots": int(shots), "engine": "Stim + PyMatching (rotated_memory_z, circuit-level noise)",
     }
     _SURFACE_CACHE[key] = res
     return res
 
 
 # ============================================================================
-# 5. TINKERCAD-STYLE 3D-IC EDA WORKBENCH + MATERIALS FOUNDRY + HOVER GUIDE UI
+# 5. AIRBRUSH & GOOGIE 3D STUDIO FRONTEND (BENCH)
 # ============================================================================
 BENCH = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>QAP: Quantum Architectural Processor</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%22-48%20-48%20352%20352%22%3E%3Crect%20x%3D%22-48%22%20y%3D%22-48%22%20width%3D%22352%22%20height%3D%22352%22%20rx%3D%2248%22%20fill%3D%22%23141618%22%2F%3E%3Cpath%20fill%3D%22%23F4F4F1%22%20d%3D%22M60%2014h43v43h-43ZM106%2014h43v43h-43ZM152%2014h43v43h-43ZM14%2060h43v43h-43ZM198%2060h43v43h-43ZM14%20106h43v43h-43ZM198%20106h43v43h-43ZM14%20152h43v43h-43ZM152%20152h43v43h-43ZM60%20198h43v43h-43ZM106%20198h43v43h-43Z%22%2F%3E%3Cpath%20fill%3D%22%23E0591F%22%20d%3D%22M207%20193L232%20205V234L207%20246Z%22%2F%3E%3C%2Fsvg%3E">
 <style>
 *{box-sizing:border-box}
-/* ================= THEME TOKENS =================
-   Five refined, rounded-neo-brutalist developer themes.
+/* ================= AIRBRUSH & GOOGIE THEME TOKENS =================
+   Five Space-Age Googie & metallic-lacquer airbrush themes (3 dark, 2 vibrant).
    Selector contract: every var consumed by inline JS is preserved. */
 :root{
   --mono:"JetBrains Mono","Cascadia Code","Fira Code",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
-  --display:"Archivo Black","Segoe UI Black","Arial Black","JetBrains Mono","Cascadia Code",ui-monospace,monospace;
+  --display:"Futura","Century Gothic","Avant Garde","Trebuchet MS","Segoe UI",sans-serif;
   --serif:var(--display);
-  /* PAPER - punchy cream: near-black ink, vermilion + royal blue */
-  --bg:#F9F4E6;--canvas:#F0E9D5;--panel:#FFFFFF;--panel2:#F4EBD5;--border:#D8CDB2;--ink-frame:#1A1610;
-  --text:#1A1610;--muted:#6E6553;--accent:#E04326;--accent-bg:#FCD9CC;--accent-fg:#FFFFFF;--accent-link:#B93317;
-  --wire:#C9BEA3;--chip-cell:#2F52C2;--good:#2E9E52;--warn:#D98E04;--bad:#D23B2F;--ent:#2F52C2;--ent-fg:#FFFFFF;
-  --kintsugi:#C98A1E;--hanko:#D23B2F;--via:#C07A1D;
-  --chart-bg:#FDFAF0;--chart-axis:#968C74;--chart-text:#1A1610;--chart-sub:#6E6553;
-  --code:#1F1B14;--code-fg:#F2ECDD;
-  --shadow:4px 4px 0 var(--ink-frame);--shadow-sm:2px 2px 0 var(--ink-frame);
-  --ent-grad:linear-gradient(90deg,#2438A8,#2F52C2,#5F7BE8,#2F52C2);
-  --m1:#E04326;--m2:#2F52C2;--m3:#2E9E52;--m4:#D98E04;
-}
-/* TERMINAL - hacker CRT: green text, everything else black (full green ramp) */
-body[data-theme="terminal"]{
-  --bg:#050806;--canvas:#080D09;--panel:#0A0F0B;--panel2:#0E150F;--border:#1E2B21;--ink-frame:#2E4A38;
-  --text:#3EE96E;--muted:#5FA872;--accent:#3EE96E;--accent-bg:#0E2415;--accent-fg:#04130A;--accent-link:#66F092;
-  --wire:#24352A;--chip-cell:#3EE96E;--good:#3EE96E;--warn:#A5E86B;--bad:#1F9E58;--ent:#4AE87E;--ent-fg:#04130A;
-  --kintsugi:#A5E86B;--hanko:#1F9E58;--via:#7FBF6A;
-  --chart-bg:#070C08;--chart-axis:#2F5238;--chart-text:#3EE96E;--chart-sub:#5FA872;
-  --code:#030604;--code-fg:#39D867;
-  --shadow:4px 4px 0 #000;--shadow-sm:2px 2px 0 #000;
-  --ent-grad:linear-gradient(90deg,#1F9E64,#4AE87E,#8CF5B0,#4AE87E);
-  --m1:#3EE96E;--m2:#4AE87E;--m3:#A5E86B;--m4:#1F9E58;
+  /* NOIR CHROME (Default Dark) - Solid black, #A2AAAD brushed alloy + #E0591F QAP orange */
+  --bg:#000000;--canvas:#070809;--panel:#0D0E10;--panel2:#16181B;--border:#636A6E;--ink-frame:#A2AAAD;
+  --text:#F4F4F1;--muted:#A2AAAD;--accent:#E0591F;--accent-bg:#2E1206;--accent-fg:#000000;--accent-link:#FF8552;
+  --wire:#52585C;--chip-cell:#E0591F;--good:#34D399;--warn:#FBBF24;--bad:#FB7185;--ent:#D0D6D9;--ent-fg:#000000;
+  --kintsugi:#E0591F;--hanko:#FB7185;--via:#E0591F;
+  --chart-bg:#050607;--chart-axis:#636A6E;--chart-text:#F4F4F1;--chart-sub:#A2AAAD;
+  --code:#000000;--code-fg:#F4F4F1;
+  --chrome:rgba(162,170,173,.28);
+  --air1:rgba(224,89,31,.18);--air2:rgba(162,170,173,.14);--air3:rgba(162,170,173,.07);
+  --shadow:0 10px 28px rgba(0,0,0,.78),0 2px 0 var(--ink-frame);
+  --shadow-sm:0 4px 12px rgba(0,0,0,.62),0 1px 0 var(--ink-frame);
+  --ent-grad:linear-gradient(90deg,#A2AAAD,#F4F4F1,#E0591F,#A2AAAD);
+  --m1:#E0591F;--m2:#A2AAAD;--m3:#F4F4F1;--m4:#636A6E;
+  --r-googie:18px 6px 18px 6px;--r-btn:14px 5px 14px 5px;
   color-scheme:dark;
 }
-/* NOCTURNE - black main stage, punchy violet + electric cyan */
-body[data-theme="uv"]{
-  --bg:#0B0910;--canvas:#110E18;--panel:#120F1A;--panel2:#191525;--border:#2B2440;--ink-frame:#453B66;
-  --text:#EBE7F7;--muted:#9C95BE;--accent:#9B6BFF;--accent-bg:#2A2050;--accent-fg:#0F0A1E;--accent-link:#C4A8FF;
-  --wire:#332C4C;--chip-cell:#6D4ED0;--good:#5BBF8A;--warn:#E5B567;--bad:#F16D7E;--ent:#22D3EE;--ent-fg:#04202A;
-  --kintsugi:#E5B567;--hanko:#F16D7E;--via:#C08A4E;
-  --chart-bg:#0E0B16;--chart-axis:#4A4170;--chart-text:#EBE7F7;--chart-sub:#9C95BE;
-  --code:#07050D;--code-fg:#D9D2F0;
-  --shadow:4px 4px 0 #030208;--shadow-sm:2px 2px 0 #030208;
-  --ent-grad:linear-gradient(90deg,#6D3FE0,#9B6BFF,#22D3EE,#9B6BFF);
-  --m1:#9B6BFF;--m2:#22D3EE;--m3:#E5B567;--m4:#F16D7E;
+/* ALLOY LIGHT (Default Light) - #A2AAAD brushed alloy, solid black ink + #E0591F QAP orange */
+body[data-theme="chrome"]{
+  --bg:#A2AAAD;--canvas:#A2AAAD;--panel:#F2F4F5;--panel2:#DCE0E2;--border:#4B5256;--ink-frame:#000000;
+  --text:#000000;--muted:#262A2C;--accent:#E0591F;--accent-bg:#F7DDD1;--accent-fg:#000000;--accent-link:#993207;
+  --wire:#4B5256;--chip-cell:#000000;--good:#116B43;--warn:#8A4F00;--bad:#B51F1F;--ent:#141618;--ent-fg:#F4F4F1;
+  --kintsugi:#993207;--hanko:#B51F1F;--via:#993207;
+  --chart-bg:#F7F8F9;--chart-axis:#4B5256;--chart-text:#000000;--chart-sub:#262A2C;
+  --code:#000000;--code-fg:#F4F4F1;
+  --chrome:rgba(255,255,255,.85);
+  --air1:rgba(224,89,31,.16);--air2:rgba(255,255,255,.32);--air3:rgba(0,0,0,.06);
+  --shadow:0 8px 22px rgba(0,0,0,.20),0 2px 0 #000000;
+  --shadow-sm:0 3px 10px rgba(0,0,0,.16),0 1px 0 #000000;
+  --ent-grad:linear-gradient(90deg,#000000,#4B5256,#E0591F,#000000);
+  --m1:#E0591F;--m2:#000000;--m3:#A2AAAD;--m4:#4B5256;
+  color-scheme:light;
+}
+/* STARLITE (Dark Vibrant) - Cosmic plum lacquer, hot flamingo coral + electric lime */
+body[data-theme="starlite"]{
+  --bg:#120A1E;--canvas:#170D28;--panel:#1B1030;--panel2:#251740;--border:#48306E;--ink-frame:#8A66BF;
+  --text:#FAF2FF;--muted:#C8B3E6;--accent:#FF4D8D;--accent-bg:#40142A;--accent-fg:#120309;--accent-link:#FF94BA;
+  --wire:#4A3173;--chip-cell:#8B4CE0;--good:#4ADE80;--warn:#FCD34D;--bad:#FF6B8B;--ent:#A8F03C;--ent-fg:#0D1A02;
+  --kintsugi:#FCD34D;--hanko:#FF6B8B;--via:#F59E0B;
+  --chart-bg:#140B24;--chart-axis:#6C4D9C;--chart-text:#FAF2FF;--chart-sub:#C8B3E6;
+  --code:#0D0717;--code-fg:#EFE3FF;
+  --chrome:rgba(255,230,255,.17);
+  --air1:rgba(255,77,141,.18);--air2:rgba(168,240,60,.12);--air3:rgba(138,102,191,.16);
+  --shadow:0 10px 28px rgba(7,2,16,.62),0 2px 0 var(--ink-frame);
+  --shadow-sm:0 4px 12px rgba(7,2,16,.48),0 1px 0 var(--ink-frame);
+  --ent-grad:linear-gradient(90deg,#70B81C,#A8F03C,#FF4D8D,#A8F03C);
+  --m1:#FF4D8D;--m2:#A8F03C;--m3:#FCD34D;--m4:#8A66BF;
   color-scheme:dark;
 }
-/* SLATE - cool steel-blue drafting desk, deep blue ink + burnt orange */
-body[data-theme="bp"]{
-  --bg:#E8EEF4;--canvas:#DCE5EE;--panel:#FDFEFF;--panel2:#DFE8F1;--border:#AFC0CF;--ink-frame:#1F3D59;
-  --text:#16283A;--muted:#4E6579;--accent:#D4560F;--accent-bg:#FADFD0;--accent-fg:#FFFFFF;--accent-link:#A8430B;
-  --wire:#A9BACB;--chip-cell:#1D5CB8;--good:#2F855A;--warn:#C08A1E;--bad:#C2403A;--ent:#1D5CB8;--ent-fg:#FFFFFF;
-  --kintsugi:#B07A1E;--hanko:#C2403A;--via:#B07A1E;
-  --chart-bg:#F2F7FB;--chart-axis:#7F93A8;--chart-text:#16283A;--chart-sub:#4E6579;
-  --code:#16242F;--code-fg:#D6E2EC;
-  --shadow:4px 4px 0 var(--ink-frame);--shadow-sm:2px 2px 0 var(--ink-frame);
-  --ent-grad:linear-gradient(90deg,#143E8C,#1D5CB8,#5F92D4,#1D5CB8);
-  --m1:#D4560F;--m2:#1D5CB8;--m3:#2F855A;--m4:#1F3D59;
-}
-/* TOKYO - Tokyo Night: midnight navy, punchy blue + cyan + purple */
-body[data-theme="tokyo"]{
-  --bg:#16161E;--canvas:#1B1C28;--panel:#1D1F2E;--panel2:#262A3E;--border:#3B4261;--ink-frame:#565F89;
-  --text:#C0CAF5;--muted:#7E87A8;--accent:#7AA2F7;--accent-bg:#2A3153;--accent-fg:#101223;--accent-link:#A9BFFF;
-  --wire:#343B58;--chip-cell:#3D59A1;--good:#9ECE6A;--warn:#E0AF68;--bad:#F7768E;--ent:#7DCFFF;--ent-fg:#0A1C2B;
-  --kintsugi:#E0AF68;--hanko:#F7768E;--via:#FF9E64;
-  --chart-bg:#191A26;--chart-axis:#4C5570;--chart-text:#C0CAF5;--chart-sub:#7E87A8;
-  --code:#0F1017;--code-fg:#B4BEE8;
-  --shadow:4px 4px 0 #0A0B12;--shadow-sm:2px 2px 0 #0A0B12;
-  --ent-grad:linear-gradient(90deg,#3D59A1,#7AA2F7,#7DCFFF,#7AA2F7);
-  --m1:#7AA2F7;--m2:#7DCFFF;--m3:#BB9AF7;--m4:#FF9E64;
+/* CRYO SCOPE (Dark Vibrant) - Cryostat obsidian jade, phosphor mint + golden amber */
+body[data-theme="oscillo"]{
+  --bg:#05120F;--canvas:#071A16;--panel:#0A1F1B;--panel2:#102B26;--border:#24544A;--ink-frame:#499686;
+  --text:#E6FFF7;--muted:#9AD6C5;--accent:#28F0B4;--accent-bg:#0B3328;--accent-fg:#031A12;--accent-link:#6BFFCF;
+  --wire:#23574C;--chip-cell:#14B88A;--good:#34F5B8;--warn:#FFD15C;--bad:#FF7A90;--ent:#FFC83D;--ent-fg:#1C1300;
+  --kintsugi:#FFD15C;--hanko:#FF7A90;--via:#F5B731;
+  --chart-bg:#061713;--chart-axis:#397D6E;--chart-text:#E6FFF7;--chart-sub:#9AD6C5;
+  --code:#030D0B;--code-fg:#CCFFEF;
+  --chrome:rgba(180,255,235,.16);
+  --air1:rgba(40,240,180,.16);--air2:rgba(255,200,61,.12);--air3:rgba(73,150,134,.14);
+  --shadow:0 10px 26px rgba(1,10,8,.62),0 2px 0 var(--ink-frame);
+  --shadow-sm:0 4px 12px rgba(1,10,8,.48),0 1px 0 var(--ink-frame);
+  --ent-grad:linear-gradient(90deg,#D99A0F,#FFC83D,#28F0B4,#FFC83D);
+  --m1:#28F0B4;--m2:#FFC83D;--m3:#499686;--m4:#34F5B8;
   color-scheme:dark;
+}
+/* GOOGIE AQUA (Vibrant Light) - Retro Space-Age lagoon turquoise, vermilion rocket + deep teal */
+body[data-theme="miami"]{
+  --bg:#E4FAF7;--canvas:#D4F3EE;--panel:#F7FFFE;--panel2:#D8F2EE;--border:#79B5AE;--ink-frame:#124249;
+  --text:#0B2429;--muted:#29545C;--accent:#BE3306;--accent-bg:#FFE1D4;--accent-fg:#FFFFFF;--accent-link:#A82D05;
+  --wire:#6DA8A1;--chip-cell:#006B75;--good:#116B43;--warn:#8A5200;--bad:#B82424;--ent:#006B75;--ent-fg:#FFFFFF;
+  --kintsugi:#A36200;--hanko:#B82424;--via:#9E5E00;
+  --chart-bg:#EFFDFB;--chart-axis:#4E8782;--chart-text:#0B2429;--chart-sub:#29545C;
+  --code:#0B2026;--code-fg:#DCFAF6;
+  --chrome:rgba(255,255,255,.78);
+  --air1:rgba(255,106,43,.15);--air2:rgba(0,180,175,.18);--air3:rgba(18,66,73,.07);
+  --shadow:0 8px 22px rgba(11,36,41,.14),0 2px 0 var(--ink-frame);
+  --shadow-sm:0 3px 10px rgba(11,36,41,.12),0 1px 0 var(--ink-frame);
+  --ent-grad:linear-gradient(90deg,#00555E,#008996,#1DB5B0,#BE3306,#008996);
+  --m1:#BE3306;--m2:#006B75;--m3:#116B43;--m4:#8A5200;
+  color-scheme:light;
+}
+/* SUNBURST (Vibrant Light) - Palm Springs apricot gold, atomic cherry + cobalt */
+body[data-theme="sunburst"]{
+  --bg:#FFF3DA;--canvas:#FAE7C0;--panel:#FFFDF7;--panel2:#F8E5BF;--border:#C9A46B;--ink-frame:#3A2212;
+  --text:#21130A;--muted:#5E3F2B;--accent:#C4271B;--accent-bg:#FFDCD7;--accent-fg:#FFFFFF;--accent-link:#9E1C12;
+  --wire:#B89259;--chip-cell:#144FB5;--good:#1B6B3A;--warn:#8A4F00;--bad:#B51F1F;--ent:#144FB5;--ent-fg:#FFFFFF;
+  --kintsugi:#9A5B00;--hanko:#B51F1F;--via:#9A5B00;
+  --chart-bg:#FFF9EB;--chart-axis:#8F6D40;--chart-text:#21130A;--chart-sub:#5E3F2B;
+  --code:#1D120C;--code-fg:#FCEFD8;
+  --chrome:rgba(255,255,255,.82);
+  --air1:rgba(244,120,40,.18);--air2:rgba(20,79,181,.12);--air3:rgba(196,39,27,.10);
+  --shadow:0 8px 22px rgba(58,34,18,.15),0 2px 0 var(--ink-frame);
+  --shadow-sm:0 3px 10px rgba(58,34,18,.12),0 1px 0 var(--ink-frame);
+  --ent-grad:linear-gradient(90deg,#0E3A8A,#144FB5,#3B82F6,#C4271B,#144FB5);
+  --m1:#C4271B;--m2:#144FB5;--m3:#1B6B3A;--m4:#8A4F00;
+  color-scheme:light;
 }
 
-/* ================= BASE ================= */
+/* ================= AIRBRUSH BASE & ATMOSPHERE ================= */
 body{margin:0;height:100vh;overflow:hidden;font:12.5px/1.5 var(--mono);color:var(--text);background:var(--bg);
-  background-image:radial-gradient(color-mix(in srgb,var(--ink-frame) 9%,transparent) 1.3px,transparent 1.3px),radial-gradient(color-mix(in srgb,var(--accent) 7%,transparent) 1.3px,transparent 1.3px);
-  background-size:26px 26px,26px 26px;background-position:0 0,13px 13px}
-body[data-theme="terminal"]{background-image:repeating-linear-gradient(0deg,rgba(62,233,110,.045) 0 1px,transparent 1px 4px)}
-body[data-theme="tokyo"]{background-image:radial-gradient(color-mix(in srgb,var(--ink-frame) 14%,transparent) 1.3px,transparent 1.3px),radial-gradient(color-mix(in srgb,var(--accent) 10%,transparent) 1.3px,transparent 1.3px);
-  background-size:26px 26px,26px 26px;background-position:0 0,13px 13px}
-body[data-theme="uv"]{background-image:radial-gradient(color-mix(in srgb,var(--ink-frame) 11%,transparent) 1.3px,transparent 1.3px),radial-gradient(color-mix(in srgb,var(--accent) 9%,transparent) 1.3px,transparent 1.3px);
-  background-size:26px 26px,26px 26px;background-position:0 0,13px 13px}
-body[data-theme="bp"]{background-image:linear-gradient(color-mix(in srgb,var(--ink-frame) 13%,transparent) 1px,transparent 1px),linear-gradient(90deg,color-mix(in srgb,var(--ink-frame) 13%,transparent) 1px,transparent 1px);
-  background-size:22px 22px,22px 22px}
+  background-image:
+    radial-gradient(ellipse 68% 55% at 14% 10%,var(--air1),transparent 65%),
+    radial-gradient(ellipse 60% 52% at 88% 86%,var(--air2),transparent 62%),
+    radial-gradient(ellipse 42% 38% at 54% 48%,var(--air3),transparent 70%)}
 ::selection{background:var(--accent);color:var(--accent-fg)}
 *{scrollbar-width:thin;scrollbar-color:var(--ink-frame) var(--panel2)}
-::-webkit-scrollbar{width:11px;height:11px}
+::-webkit-scrollbar{width:10px;height:10px}
 ::-webkit-scrollbar-track{background:var(--panel2)}
-::-webkit-scrollbar-thumb{background:var(--ink-frame);border-radius:8px;border:2px solid var(--panel2)}
+::-webkit-scrollbar-thumb{background:var(--ink-frame);border-radius:999px;border:2px solid var(--panel2)}
 ::-webkit-scrollbar-thumb:hover{background:var(--accent)}
-.skip-link{position:absolute;left:-9999px;top:8px;z-index:200;background:var(--accent);color:var(--accent-fg);padding:8px 14px;border-radius:12px;font-weight:800;text-decoration:none;border:2px solid var(--ink-frame);box-shadow:var(--shadow-sm)}
+.skip-link{position:absolute;left:-9999px;top:8px;z-index:200;background:var(--accent);color:var(--accent-fg);padding:8px 14px;border-radius:var(--r-btn);font-weight:800;text-decoration:none;border:2px solid var(--ink-frame);box-shadow:var(--shadow-sm)}
 .skip-link:focus{left:8px}
 
-/* ================= HEADER ================= */
-header{height:52px;display:flex;gap:10px;align-items:center;padding:5px 16px 0;background:var(--panel);border-bottom:2.5px solid var(--ink-frame);position:relative;z-index:40}
-header::before{content:"";position:absolute;top:0;left:0;right:0;height:5px;background:repeating-linear-gradient(90deg,var(--m1) 0 26px,var(--m2) 0 52px,var(--m3) 0 78px,var(--m4) 0 104px)}
+/* ================= GOOGIE CONSOLE HEADER ================= */
+header{height:54px;display:flex;gap:10px;align-items:center;padding:5px 16px 0;
+  background:linear-gradient(180deg,color-mix(in srgb,var(--panel2) 48%,var(--panel)),var(--panel));
+  border-bottom:2px solid var(--ink-frame);box-shadow:inset 0 1px 0 var(--chrome),0 4px 16px rgba(0,0,0,.18);
+  position:relative;z-index:40}
+header::before{content:"";position:absolute;top:0;left:0;right:0;height:4px;
+  background:linear-gradient(90deg,var(--m1) 0%,var(--m2) 34%,var(--m3) 68%,var(--m1) 100%)}
 .brand{display:flex;align-items:center;gap:10px;white-space:nowrap;color:var(--text)}
-.brand-logo{width:34px;height:34px;flex:0 0 34px;display:block}
+.brand-logo{width:36px;height:36px;flex:0 0 36px;display:block;filter:drop-shadow(0 2px 5px color-mix(in srgb,var(--accent) 32%,transparent))}
 .brand-text{display:flex;flex-direction:column;line-height:1.05}
-.brand-code{font-family:var(--display);font-weight:400;font-size:17px;letter-spacing:2.5px;color:var(--text);text-shadow:3px 3px 0 var(--accent)}
-.brand-sub{font-size:9.5px;font-weight:700;letter-spacing:1.6px;text-transform:uppercase;color:var(--muted)}
-.tabs{display:flex;gap:4px;background:var(--panel2);padding:4px;border-radius:999px;border:2px solid var(--ink-frame)}
-.tabs button{border:2px solid transparent;background:transparent;padding:4px 10px;border-radius:999px;font-weight:800;font-size:11px;letter-spacing:.5px;color:var(--muted);white-space:nowrap;text-transform:uppercase}
-.tabs button.on{background:var(--accent);color:var(--accent-fg);border-color:var(--ink-frame);box-shadow:2px 2px 0 var(--ink-frame)}
-.tabs button:hover:not(.on){color:var(--text);transform:none;box-shadow:none}
+.brand-wordmark{height:18px;width:auto;display:block;margin-bottom:2px}
+.brand-sub{font-size:9px;font-weight:700;letter-spacing:1.8px;text-transform:uppercase;color:var(--muted)}
+.tabs{display:flex;gap:4px;background:var(--panel2);padding:4px;border-radius:999px;border:1.5px solid var(--ink-frame);box-shadow:inset 0 1px 3px rgba(0,0,0,.22)}
+.tabs button{border:1.5px solid transparent;background:transparent;padding:4px 12px;border-radius:999px;font-family:var(--display);font-weight:800;font-size:11px;letter-spacing:.9px;color:var(--muted);white-space:nowrap;text-transform:uppercase;box-shadow:none}
+.tabs button.on{background:linear-gradient(135deg,var(--accent),color-mix(in srgb,var(--accent) 76%,var(--m3)));color:var(--accent-fg);border-color:var(--ink-frame);box-shadow:inset 0 1px 0 var(--chrome),0 2px 10px color-mix(in srgb,var(--accent) 40%,transparent)}
+.tabs button:hover:not(.on){color:var(--text);transform:none;box-shadow:none;background:color-mix(in srgb,var(--accent) 10%,transparent)}
 #msg{font-size:11.5px;color:var(--muted);margin-right:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 6px}
-#msg::before{content:"> ";color:var(--accent);font-weight:800}
+#msg::before{content:"* ";color:var(--accent);font-weight:800}
 
-/* ================= CONTROLS ================= */
-button,select{font:700 11.5px var(--mono);text-transform:uppercase;letter-spacing:.5px;color:var(--text);background:var(--panel2);border:2px solid var(--ink-frame);border-radius:10px;padding:5px 10px;cursor:pointer;transition:transform .07s ease,box-shadow .07s ease,border-color .07s ease}
-button:hover:not(:disabled),select:hover{transform:translate(-1px,-1px);box-shadow:3px 3px 0 var(--ink-frame)}
-button:active:not(:disabled),select:active{transform:translate(1px,1px);box-shadow:0 0 0 var(--ink-frame)}
-button.primary{background:var(--accent);color:var(--accent-fg);font-weight:800;box-shadow:var(--shadow-sm)}
-button.primary:hover{box-shadow:3px 3px 0 var(--ink-frame)}
+/* ================= AIRBRUSH LACQUER CONTROLS ================= */
+button,select{font:700 11px var(--mono);text-transform:uppercase;letter-spacing:.6px;color:var(--text);
+  background:linear-gradient(180deg,color-mix(in srgb,var(--panel2) 85%,var(--panel)),var(--panel2));
+  border:1.5px solid var(--ink-frame);border-radius:var(--r-btn);padding:5px 11px;cursor:pointer;
+  box-shadow:inset 0 1px 0 var(--chrome);
+  transition:transform .12s cubic-bezier(.22,1,.36,1),box-shadow .12s ease,border-color .12s ease,background-color .12s ease}
+button:hover:not(:disabled),select:hover{transform:translateY(-1px);border-color:var(--accent);box-shadow:inset 0 1px 0 var(--chrome),var(--shadow-sm)}
+button:active:not(:disabled),select:active{transform:translateY(0);box-shadow:inset 0 2px 4px rgba(0,0,0,.22)}
+button.primary{background:linear-gradient(135deg,var(--accent),color-mix(in srgb,var(--accent) 78%,var(--m3)));color:var(--accent-fg);font-weight:800;border-color:var(--ink-frame);box-shadow:inset 0 1px 0 var(--chrome),0 3px 12px color-mix(in srgb,var(--accent) 34%,transparent)}
+button.primary:hover:not(:disabled){box-shadow:inset 0 1px 0 var(--chrome),0 5px 16px color-mix(in srgb,var(--accent) 48%,transparent)}
 button.warn-btn{background:var(--bad);color:#fff;font-weight:800}
 button:disabled,select:disabled{cursor:not-allowed;opacity:.45;transform:none;box-shadow:none}
-button.on-pill{background:var(--accent-bg);border-color:var(--ink-frame);color:var(--accent);font-weight:800}
+button.on-pill{background:var(--accent-bg);border-color:var(--accent);color:var(--accent);font-weight:800}
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
-.badge{display:inline-block;padding:1px 8px;border-radius:999px;font-size:10.5px;font-weight:800;letter-spacing:.5px;text-transform:uppercase;background:var(--accent-bg);color:var(--accent);border:1.5px solid color-mix(in srgb,var(--accent) 45%,var(--border))}
+.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:10px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;background:var(--accent-bg);color:var(--accent);border:1.5px solid color-mix(in srgb,var(--accent) 48%,var(--border))}
 
 @keyframes coachPulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 60%,transparent)}70%{box-shadow:0 0 0 10px color-mix(in srgb,var(--accent) 0%,transparent)}100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 0%,transparent)}}
 .coach-target{animation:coachPulse 1.2s ease-out 2;box-shadow:0 0 0 2.5px var(--accent);border-color:var(--accent)!important;position:relative;z-index:25}
 
 /* ===== MODE 1: 3D CHIP STUDIO ===== */
-#benchMode{position:fixed;inset:52px 0 0 0;display:grid;grid-template-columns:240px 1fr 286px;grid-template-rows:1fr 138px}
+#benchMode{position:fixed;inset:54px 0 0 0;display:grid;grid-template-columns:244px 1fr 290px;grid-template-rows:1fr 138px}
 
-#leftDock{grid-column:1;grid-row:1/3;background:var(--panel);border-right:2.5px solid var(--ink-frame);display:flex;flex-direction:column;overflow:auto;padding:12px;gap:12px;z-index:20}
-.secTitle{font-size:10.5px;font-weight:800;text-transform:uppercase;letter-spacing:1.5px;color:var(--muted);margin:0 0 8px;display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid var(--border);padding-bottom:5px}
-.secTitle>span:first-child::before{content:"//";color:var(--accent);margin-right:6px;font-weight:800}
+#leftDock{grid-column:1;grid-row:1/3;background:linear-gradient(180deg,var(--panel),color-mix(in srgb,var(--panel2) 45%,var(--panel)));border-right:2px solid var(--ink-frame);display:flex;flex-direction:column;overflow:auto;padding:12px;gap:12px;z-index:20}
+.secTitle{font-family:var(--display);font-size:10.5px;font-weight:800;text-transform:uppercase;letter-spacing:1.6px;color:var(--muted);margin:0 0 8px;display:flex;justify-content:space-between;align-items:center;border-bottom:1.5px solid var(--border);padding-bottom:5px}
+.secTitle>span:first-child::before{content:"+";color:var(--accent);margin-right:6px;font-weight:900}
 
 .partGrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-.partCard{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:10px 5px;border-radius:12px;background:var(--panel2);border:2px solid var(--ink-frame);font-weight:800;font-size:11px;cursor:grab;text-align:center;text-transform:none;letter-spacing:0}
-.partCard.on{border-color:var(--ink-frame);background:var(--accent-bg);color:var(--accent);box-shadow:3px 3px 0 var(--ink-frame)}
+.partCard{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:10px 6px;border-radius:var(--r-btn);background:linear-gradient(160deg,color-mix(in srgb,var(--panel2) 78%,var(--panel)),var(--panel2));border:1.5px solid var(--border);font-weight:800;font-size:11px;cursor:grab;text-align:center;text-transform:none;letter-spacing:0;box-shadow:inset 0 1px 0 var(--chrome)}
+.partCard.on{border-color:var(--accent);background:var(--accent-bg);color:var(--accent);box-shadow:inset 0 1px 0 var(--chrome),0 4px 12px color-mix(in srgb,var(--accent) 26%,transparent)}
 .partCard svg{width:26px;height:26px;display:block}
 .partCard small{font-weight:500;font-size:10.5px;color:var(--muted);text-transform:none;letter-spacing:0}
 .partCard.on small{color:var(--accent)}
 
 .quickRow{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:8px}
-.quickBtn{font-size:10.5px;font-weight:800;padding:6px 6px;border-radius:10px;background:color-mix(in srgb,var(--ent) 13%,var(--panel2));color:var(--text)}
+.quickBtn{font-size:10.5px;font-weight:800;padding:6px 6px;border-radius:var(--r-btn);background:color-mix(in srgb,var(--ent) 14%,var(--panel2));color:var(--text)}
 .toolTip{font-size:11px;color:var(--muted);padding:2px 2px 0;line-height:1.45}
 .presetRow{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .presetRow select{width:100%;padding:4px 6px;font-size:11px}
 
 .layerStack{display:flex;flex-direction:column;gap:6px}
-.layerRow{display:grid;grid-template-columns:14px 1fr auto auto auto;align-items:center;gap:7px;padding:7px 8px;border-radius:10px;background:var(--panel2);border:2px solid var(--border);cursor:pointer;transition:.12s}
+.layerRow{display:grid;grid-template-columns:14px 1fr auto auto auto;align-items:center;gap:7px;padding:7px 8px;border-radius:12px 4px 12px 4px;background:var(--panel2);border:1.5px solid var(--border);cursor:pointer;transition:.12s}
 .layerRow:hover{border-color:var(--ink-frame)}
-.layerRow.active{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,var(--panel2));box-shadow:inset 4px 0 0 var(--accent)}
+.layerRow.active{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,var(--panel2));box-shadow:inset 4px 0 0 var(--accent)}
 .layerRow.hidden{opacity:.4}
-.layerSwatch{width:14px;height:14px;border-radius:5px;border:1.5px solid var(--ink-frame)}
+.layerSwatch{width:14px;height:14px;border-radius:50%;border:1.5px solid var(--ink-frame)}
 .layerName{font-weight:800;font-size:11px;line-height:1.15}
 .layerName small{display:block;font-weight:500;font-size:10.5px;color:var(--muted)}
-.layerCount{font:700 10.5px var(--mono);color:var(--muted);background:var(--panel);border:1.5px solid var(--border);padding:1px 6px;border-radius:6px}
-.eyeBtn{border:0;background:transparent;padding:2px 5px;font-size:10.5px;font-weight:800;color:var(--muted);text-transform:uppercase}
+.layerCount{font:700 10.5px var(--mono);color:var(--muted);background:var(--panel);border:1.5px solid var(--border);padding:1px 6px;border-radius:999px}
+.eyeBtn{border:0;background:transparent;padding:2px 5px;font-size:10.5px;font-weight:800;color:var(--muted);text-transform:uppercase;box-shadow:none}
 button.eyeBtn:hover{transform:none;box-shadow:none;color:var(--accent);border:0}
-.delLayerBtn{border:0;background:transparent;color:var(--muted);padding:1px 5px;font-size:14px;opacity:.7}
+.delLayerBtn{border:0;background:transparent;color:var(--muted);padding:1px 5px;font-size:14px;opacity:.7;box-shadow:none}
 button.delLayerBtn:hover{transform:none;box-shadow:none;color:var(--bad);opacity:1;border:0}
 
-.viaBox{background:var(--panel2);border:2px solid var(--ink-frame);border-radius:12px;padding:10px;display:flex;flex-direction:column;gap:7px}
+.viaBox{background:var(--panel2);border:1.5px solid var(--ink-frame);border-radius:var(--r-googie);padding:10px;display:flex;flex-direction:column;gap:7px}
 .viaBox label{display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:700;gap:6px}
 .viaBox select{padding:3px 6px;font-size:11px;max-width:140px}
 
-/* Center 3D Workplane */
-#canvasWrap{grid-column:2;grid-row:1;position:relative;overflow:hidden;background:var(--canvas);background-image:radial-gradient(color-mix(in srgb,var(--ink-frame) 16%,transparent) 1.4px,transparent 1.4px);background-size:22px 22px;outline:2.5px solid var(--ink-frame);outline-offset:-2.5px}
+/* Center 3D Workplane with Airbrush Radial Mist */
+#canvasWrap{grid-column:2;grid-row:1;position:relative;overflow:hidden;background:var(--canvas);
+  background-image:
+    radial-gradient(ellipse 65% 58% at 50% 42%,var(--air2),transparent 66%),
+    radial-gradient(ellipse 52% 44% at 18% 82%,var(--air1),transparent 64%),
+    radial-gradient(color-mix(in srgb,var(--ink-frame) 20%,transparent) 1.2px,transparent 1.2px);
+  background-size:100% 100%,100% 100%,24px 24px;
+  outline:2px solid var(--ink-frame);outline-offset:-2px}
 #view{position:absolute;inset:0;touch-action:none}
-#entBanner{position:absolute;left:12px;right:12px;top:10px;z-index:18;background:color-mix(in srgb,var(--panel) 94%,transparent);backdrop-filter:blur(10px);border:2.5px solid var(--ent);border-radius:14px;padding:8px 12px;display:flex;flex-direction:column;gap:6px;box-shadow:4px 4px 0 color-mix(in srgb,var(--ent) 28%,transparent)}
-#entBanner.active{box-shadow:5px 5px 0 color-mix(in srgb,var(--ent) 45%,transparent)}
+/* Single frosted glass HUD surface (antislop R-10 budget: 1) */
+#entBanner{position:absolute;left:12px;right:12px;top:10px;z-index:18;background:color-mix(in srgb,var(--panel) 88%,transparent);backdrop-filter:blur(10px);border:2px solid var(--ent);border-radius:var(--r-googie);padding:8px 14px;display:flex;flex-direction:column;gap:6px;box-shadow:inset 0 1px 0 var(--chrome),0 6px 20px color-mix(in srgb,var(--ent) 22%,transparent)}
+#entBanner.active{box-shadow:inset 0 1px 0 var(--chrome),0 8px 24px color-mix(in srgb,var(--ent) 38%,transparent)}
 .entTopRow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px;font-weight:800}
-#entBanner .eDot{width:9px;height:9px;border-radius:50%;background:var(--ent);box-shadow:0 0 8px color-mix(in srgb,var(--ent) 55%,transparent);flex:0 0 9px}
-.entBarTrack{height:12px;width:100%;border-radius:999px;background:color-mix(in srgb,var(--ent) 12%,var(--panel2));border:1.5px solid color-mix(in srgb,var(--ent) 35%,var(--border));overflow:hidden}
+#entBanner .eDot{width:9px;height:9px;border-radius:50%;background:var(--ent);box-shadow:0 0 8px color-mix(in srgb,var(--ent) 65%,transparent);flex:0 0 9px}
+.entBarTrack{height:11px;width:100%;border-radius:999px;background:color-mix(in srgb,var(--ent) 12%,var(--panel2));border:1.5px solid color-mix(in srgb,var(--ent) 38%,var(--border));overflow:hidden}
 @keyframes entGlow{0%{background-position:0% 50%}100%{background-position:200% 50%}}
-.entBarFill{height:100%;width:0%;border-radius:999px;background:var(--ent-grad);background-size:200% 100%;transition:width .3s ease;box-shadow:0 0 10px color-mix(in srgb,var(--ent) 45%,transparent)}
+.entBarFill{height:100%;width:0%;border-radius:999px;background:var(--ent-grad);background-size:200% 100%;transition:width .3s ease}
 .entBarFill.live{animation:entGlow 2.4s linear infinite}
-.bellBadge{background:var(--ent);color:var(--ent-fg);border:1.5px solid var(--ink-frame);padding:1px 8px;border-radius:999px;font:800 10.5px var(--mono);text-transform:uppercase;letter-spacing:.5px}
-.entPairChip{font:800 10.5px var(--mono);padding:1px 7px;border-radius:8px;background:color-mix(in srgb,var(--ent) 15%,var(--panel2));color:var(--ent);border:1.5px solid color-mix(in srgb,var(--ent) 45%,transparent)}
+.bellBadge{background:var(--ent);color:var(--ent-fg);border:1.5px solid var(--ink-frame);padding:1px 9px;border-radius:999px;font:800 10px var(--mono);text-transform:uppercase;letter-spacing:.6px}
+.entPairChip{font:800 10.5px var(--mono);padding:1px 8px;border-radius:999px;background:color-mix(in srgb,var(--ent) 16%,var(--panel2));color:var(--ent);border:1.5px solid color-mix(in srgb,var(--ent) 45%,transparent)}
 #topStrip{position:absolute;left:50%;transform:translateX(-50%);top:72px;display:flex;gap:7px;align-items:center;pointer-events:none;z-index:15;max-width:calc(100% - 24px)}
 #topStrip>*{pointer-events:auto}
-.pill{background:var(--panel);border:2px solid var(--ink-frame);border-radius:999px;padding:5px 10px;display:flex;align-items:center;gap:7px;box-shadow:var(--shadow-sm)}
-.pillSep{width:2px;height:16px;background:var(--border);margin:0 2px;border-radius:2px}
+.pill{background:linear-gradient(180deg,color-mix(in srgb,var(--panel2) 45%,var(--panel)),var(--panel));border:1.5px solid var(--ink-frame);border-radius:999px;padding:5px 12px;display:flex;align-items:center;gap:7px;box-shadow:inset 0 1px 0 var(--chrome),var(--shadow-sm)}
+.pillSep{width:1.5px;height:16px;background:var(--border);margin:0 2px;border-radius:2px}
 #matBadge{font:800 11px var(--mono);color:var(--accent);cursor:pointer;text-transform:uppercase;letter-spacing:.3px}
 .pDisk{width:18px;height:18px;flex:0 0 18px;vertical-align:middle}
 
 #viewCube{position:absolute;right:12px;bottom:8px;z-index:15}
-.cubeBox{background:var(--panel);border:2px solid var(--ink-frame);border-radius:999px;padding:3px 5px;box-shadow:var(--shadow-sm);display:flex;align-items:center;gap:3px}
-.cubeBox button{border:2px solid transparent;background:transparent;padding:3px 8px;font-size:11px;font-weight:800;border-radius:999px;color:var(--muted);text-transform:uppercase}
+.cubeBox{background:var(--panel);border:1.5px solid var(--ink-frame);border-radius:999px;padding:3px 6px;box-shadow:inset 0 1px 0 var(--chrome),var(--shadow-sm);display:flex;align-items:center;gap:3px}
+.cubeBox button{border:1.5px solid transparent;background:transparent;padding:3px 9px;font-size:11px;font-weight:800;border-radius:999px;color:var(--muted);text-transform:uppercase;box-shadow:none}
 .cubeBox button:hover{color:var(--text);transform:none;box-shadow:none}
 .cubeBox button.on{background:var(--accent);color:var(--accent-fg)}
 
-#coachCard{position:absolute;left:12px;bottom:44px;width:320px;max-width:calc(100% - 24px);z-index:22;background:var(--panel);border:2.5px solid var(--ink-frame);border-radius:16px;padding:12px 14px;box-shadow:5px 5px 0 var(--ink-frame)}
+#coachCard{position:absolute;left:12px;bottom:44px;width:324px;max-width:calc(100% - 24px);z-index:22;background:var(--panel);border:2px solid var(--ink-frame);border-radius:var(--r-googie);padding:13px 15px;box-shadow:inset 0 1px 0 var(--chrome),var(--shadow)}
 #coachCard .cTop{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:7px}
-#coachCard .cTitle{font-family:var(--display);font-weight:400;font-size:12px;color:var(--accent);text-transform:uppercase;letter-spacing:.8px}
+#coachCard .cTitle{font-family:var(--display);font-weight:800;font-size:12.5px;color:var(--accent);text-transform:uppercase;letter-spacing:1px}
 #coachCard .cSteps{display:flex;gap:4px;margin-bottom:8px}
-#coachCard .cSteps i{flex:1;height:6px;border-radius:3px;background:var(--border);display:block}
+#coachCard .cSteps i{flex:1;height:6px;border-radius:999px;background:var(--border);display:block}
 #coachCard .cSteps i.done{background:var(--good)}
 #coachCard .cSteps i.cur{background:var(--accent)}
 #coachCard .cBody{font-size:11.5px;line-height:1.5;margin-bottom:8px}
 #coachCard .cWhy{font-size:11px;color:var(--muted);background:var(--panel2);border:1.5px dashed var(--border);border-radius:10px;padding:7px 9px;margin-bottom:8px}
 #coachCard .cAct{display:flex;gap:7px;align-items:center;flex-wrap:wrap}
 
-#floatInsp{position:absolute;right:12px;top:114px;width:216px;z-index:16;background:var(--panel);border:2px solid var(--ink-frame);border-radius:14px;padding:11px;box-shadow:var(--shadow);display:none}
-#floatInsp h3{margin:0 0 7px;font-size:11px;display:flex;justify-content:space-between;align-items:center;text-transform:uppercase;letter-spacing:1px}
-#floatInsp .fRow{display:flex;justify-content:space-between;font-size:11px;padding:3px 0;border-bottom:1.5px dashed var(--border)}
+#floatInsp{position:absolute;right:12px;top:114px;width:220px;z-index:16;background:var(--panel);border:2px solid var(--ink-frame);border-radius:var(--r-googie);padding:11px;box-shadow:inset 0 1px 0 var(--chrome),var(--shadow);display:none}
+#floatInsp h3{margin:0 0 7px;font-family:var(--display);font-size:11px;display:flex;justify-content:space-between;align-items:center;text-transform:uppercase;letter-spacing:1px}
+#floatInsp .fRow{display:flex;justify-content:space-between;font-size:11px;padding:3px 0;border-bottom:1px dashed var(--border)}
 #floatInsp .fRow b{font-family:var(--mono);font-variant-numeric:tabular-nums}
 
-#legendStrip{position:absolute;left:12px;bottom:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:var(--panel);border:2px solid var(--ink-frame);border-radius:999px;padding:5px 12px;font-size:10.5px;color:var(--muted);z-index:15;box-shadow:var(--shadow-sm)}
+#legendStrip{position:absolute;left:12px;bottom:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:var(--panel);border:1.5px solid var(--ink-frame);border-radius:999px;padding:5px 13px;font-size:10.5px;color:var(--muted);z-index:15;box-shadow:inset 0 1px 0 var(--chrome),var(--shadow-sm)}
 .legItem{display:flex;align-items:center;gap:5px;font-weight:700}
 .legDot{width:10px;height:10px;border-radius:50%;border:1.5px solid var(--ink-frame)}
 
 /* Right Dock */
-#rightDock{grid-column:3;grid-row:1/3;background:var(--panel);border-left:2.5px solid var(--ink-frame);display:flex;flex-direction:column;overflow:auto;padding:12px;gap:12px;z-index:20}
-.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:0;background:var(--panel2);border:2px solid var(--ink-frame);border-radius:12px;overflow:hidden}
-.kpi{padding:7px 4px;text-align:center;cursor:help;border-right:2px solid var(--border)}
+#rightDock{grid-column:3;grid-row:1/3;background:linear-gradient(180deg,var(--panel),color-mix(in srgb,var(--panel2) 45%,var(--panel)));border-left:2px solid var(--ink-frame);display:flex;flex-direction:column;overflow:auto;padding:12px;gap:12px;z-index:20}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:0;background:var(--panel2);border:1.5px solid var(--ink-frame);border-radius:var(--r-btn);overflow:hidden;box-shadow:inset 0 1px 0 var(--chrome)}
+.kpi{padding:7px 4px;text-align:center;cursor:help;border-right:1.5px solid var(--border)}
 .kpi:last-child{border-right:0}
 .kpi:hover{background:var(--accent-bg)}
 .kpi small{display:block;font-size:9px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.6px}
 .kpi b{font-size:12.5px;font-family:var(--mono);font-variant-numeric:tabular-nums;font-weight:800}
-.ketBox{font:700 11.5px var(--mono);background:var(--code);color:var(--code-fg);border:2px solid var(--ink-frame);border-left:6px solid var(--ent);border-radius:10px;padding:7px 9px;margin-top:8px;word-break:break-word}
+.ketBox{font:700 11.5px var(--mono);background:var(--code);color:var(--code-fg);border:1.5px solid var(--ink-frame);border-left:5px solid var(--ent);border-radius:12px 4px 12px 4px;padding:7px 9px;margin-top:8px;word-break:break-word}
 .row{display:grid;grid-template-columns:auto 1fr 42px;gap:6px;align-items:center;font:700 11px var(--mono);margin:3px 0}
 .barwrap{background:var(--panel2);border:1.5px solid var(--border);height:10px;border-radius:999px;overflow:hidden;position:relative}
 .barwrap i{display:block;height:100%;border-radius:999px}
 .barwrap b{position:absolute;top:0;bottom:0;width:2px;background:var(--text);opacity:.7}
 .entGrid{display:grid;gap:3px;margin-top:5px}
-.entCell{aspect-ratio:1;border-radius:6px;display:grid;place-items:center;font:800 10.5px var(--mono);color:#fff}
-.gateGroupLabel{font-size:10px;font-weight:800;color:var(--muted);margin:7px 0 4px;text-transform:uppercase;letter-spacing:1.3px}
-.gateGroupLabel::before{content:"//";color:var(--accent);margin-right:5px}
+.entCell{aspect-ratio:1;border-radius:8px 3px 8px 3px;display:grid;place-items:center;font:800 10.5px var(--mono);color:#fff}
+.gateGroupLabel{font-family:var(--display);font-size:10px;font-weight:800;color:var(--muted);margin:7px 0 4px;text-transform:uppercase;letter-spacing:1.4px}
+.gateGroupLabel::before{content:"+";color:var(--accent);margin-right:5px}
 .gateGrid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
-.gateGrid button{padding:8px 2px;font-size:11.5px;font-weight:800;border-radius:10px;border:2px solid var(--ink-frame);border-left:6px solid var(--gc,var(--accent));background:var(--panel2);cursor:grab;text-transform:none;letter-spacing:0}
-.gateGrid button:hover{transform:translate(-1px,-1px);box-shadow:3px 3px 0 var(--ink-frame)}
-.gateGrid button.on{border-color:var(--ink-frame);background:var(--accent-bg);color:var(--accent);box-shadow:2px 2px 0 var(--ink-frame)}
-.gateGrid button.ent-gate{background:color-mix(in srgb,var(--ent) 14%,var(--panel2));border-color:color-mix(in srgb,var(--ent) 45%,var(--ink-frame))}
+.gateGrid button{padding:8px 2px;font-size:11.5px;font-weight:800;border-radius:11px 4px 11px 4px;border:1.5px solid var(--border);border-left:5px solid var(--gc,var(--accent));background:var(--panel2);cursor:grab;text-transform:none;letter-spacing:0}
+.gateGrid button:hover{transform:translateY(-1px);border-color:var(--ink-frame);box-shadow:var(--shadow-sm)}
+.gateGrid button.on{border-color:var(--accent);background:var(--accent-bg);color:var(--accent)}
+.gateGrid button.ent-gate{background:color-mix(in srgb,var(--ent) 14%,var(--panel2));border-color:color-mix(in srgb,var(--ent) 48%,var(--ink-frame))}
 .ctrl{display:flex;flex-direction:column;gap:5px;font-size:11px}
 .ctrl label{display:flex;justify-content:space-between;align-items:center;gap:6px;font-weight:700}
 .ctrl label b{font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--accent)}
 input[type=range]{accent-color:var(--accent);cursor:pointer}
 .ctrl input[type=range]{width:100%}
-pre{font-size:11px;white-space:pre-wrap;background:var(--code);color:var(--code-fg);padding:8px 9px;border-radius:10px;border:2px solid var(--ink-frame);max-height:120px;overflow:auto;margin:5px 0 0;font-family:var(--mono)}
+pre{font-size:11px;white-space:pre-wrap;background:var(--code);color:var(--code-fg);padding:8px 10px;border-radius:12px 4px 12px 4px;border:1.5px solid var(--ink-frame);max-height:120px;overflow:auto;margin:5px 0 0;font-family:var(--mono)}
 
 /* Bottom Circuit Timeline */
-#wiresWrap{grid-column:2;grid-row:2;background:var(--panel);border-top:2.5px solid var(--ink-frame);display:flex;flex-direction:column;overflow:hidden;z-index:15}
-#wiresHead{display:flex;justify-content:space-between;align-items:center;padding:6px 12px;border-bottom:2px solid var(--border);font-size:10.5px;color:var(--muted);background:var(--panel2);text-transform:uppercase;letter-spacing:.8px}
-#wiresHead b{font-weight:800}
-#wiresHead b::before{content:"//";color:var(--accent);margin-right:5px}
+#wiresWrap{grid-column:2;grid-row:2;background:var(--panel);border-top:2px solid var(--ink-frame);display:flex;flex-direction:column;overflow:hidden;z-index:15}
+#wiresHead{display:flex;justify-content:space-between;align-items:center;padding:6px 12px;border-bottom:1.5px solid var(--border);font-size:10.5px;color:var(--muted);background:var(--panel2);text-transform:uppercase;letter-spacing:.9px}
+#wiresHead b{font-family:var(--display);font-weight:800}
+#wiresHead b::before{content:"+";color:var(--accent);margin-right:5px}
 #wires{flex:1;overflow:auto;padding:8px 12px}
 .wire{display:flex;align-items:center;margin-bottom:3px}
 .wire span{width:58px;flex:none;font:800 11.5px var(--mono);color:var(--muted);display:flex;align-items:center;gap:4px}
 .wire span i{width:9px;height:9px;border-radius:50%;display:inline-block;border:1.5px solid var(--ink-frame)}
-button.cell{width:40px;height:27px;flex:none;border:2px solid transparent;border-radius:9px;padding:0;background:linear-gradient(var(--wire),var(--wire)) center/100% 2.5px no-repeat;font-size:11.5px;font-weight:800;text-transform:none;letter-spacing:0}
+button.cell{width:40px;height:27px;flex:none;border:1.5px solid transparent;border-radius:10px 4px 10px 4px;padding:0;background:linear-gradient(var(--wire),var(--wire)) center/100% 2.5px no-repeat;font-size:11.5px;font-weight:800;text-transform:none;letter-spacing:0;box-shadow:none}
 button.cell:hover{transform:none;box-shadow:none;border-color:transparent;background:linear-gradient(var(--accent),var(--accent)) center/100% 2.5px no-repeat}
-button.cell.full{background:var(--chip-cell);color:#fff;border-color:var(--panel);box-shadow:2px 2px 0 rgba(0,0,0,.25)}
+button.cell.full{background:var(--chip-cell);color:#fff;border-color:var(--panel);box-shadow:0 2px 6px rgba(0,0,0,.28)}
 button.cell.active{outline:3px solid var(--ent);outline-offset:1px}
 button.cell.pending{outline:2.5px dashed var(--warn);outline-offset:1px;background:color-mix(in srgb,var(--warn) 25%,transparent)}
-/* Terminal: green chip cells need near-black text */
-body[data-theme="terminal"] button.cell.full{color:#04130A;border-color:#050806}
+body[data-theme="oscillo"] button.cell.full{color:#031A12;border-color:#05120F}
+body[data-theme="jetage"] button.cell.full{color:#000000;border-color:#000000}
 
 /* ===== MODE 2, 3, 4: MATERIALS, READOUT & CODE LAB ===== */
-#matMode,#vnaMode{position:fixed;inset:52px 0 0 0;display:none;grid-template-columns:340px 1fr 340px;gap:12px;padding:12px;overflow:auto;background:transparent}
-#labMode{position:fixed;inset:52px 0 0 0;display:none;grid-template-columns:410px 1fr;background:transparent}
-#labSide{padding:14px;overflow:auto;border-right:2.5px solid var(--ink-frame);background:var(--panel);display:flex;flex-direction:column;gap:9px}
-#labSrc{width:100%;height:195px;background:var(--code);color:var(--code-fg);border:2px solid var(--ink-frame);border-radius:12px;padding:10px;font:12px/1.5 var(--mono);resize:vertical}
-#labMain{position:relative;overflow:hidden;background:var(--canvas);background-image:radial-gradient(color-mix(in srgb,var(--ink-frame) 16%,transparent) 1.4px,transparent 1.4px);background-size:22px 22px}
+#matMode,#vnaMode{position:fixed;inset:54px 0 0 0;display:none;grid-template-columns:340px 1fr 340px;gap:12px;padding:12px;overflow:auto;background:transparent}
+#labMode{position:fixed;inset:54px 0 0 0;display:none;grid-template-columns:410px 1fr;background:transparent}
+#labSide{padding:14px;overflow:auto;border-right:2px solid var(--ink-frame);background:var(--panel);display:flex;flex-direction:column;gap:9px}
+#labSrc{width:100%;height:195px;background:var(--code);color:var(--code-fg);border:1.5px solid var(--ink-frame);border-radius:var(--r-googie);padding:10px;font:12px/1.5 var(--mono);resize:vertical}
+#labMain{position:relative;overflow:hidden;background:var(--canvas);
+  background-image:
+    radial-gradient(ellipse 64% 54% at 52% 45%,var(--air2),transparent 65%),
+    radial-gradient(color-mix(in srgb,var(--ink-frame) 18%,transparent) 1.2px,transparent 1.2px);
+  background-size:100% 100%,24px 24px}
 #labView{position:absolute;inset:0;touch-action:none}
 #labOverlay{position:absolute;left:12px;right:12px;top:12px;z-index:10;display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:space-between;pointer-events:none}
 #labOverlay>*{pointer-events:auto}
 .lab-bs{max-width:128px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
 
-.card{background:var(--panel);border:2.5px solid var(--ink-frame);border-radius:16px;padding:14px;display:flex;flex-direction:column;gap:10px;overflow:auto;box-shadow:var(--shadow)}
-.card h2{margin:0;font-family:var(--display);font-weight:400;font-size:13px;letter-spacing:.6px;text-transform:uppercase;display:flex;justify-content:space-between;align-items:center;gap:8px;border-bottom:2px solid var(--border);padding-bottom:8px}
-.card h4{margin:6px 0 2px;font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:1.3px;color:var(--muted)}
-.card h4::before{content:"//";color:var(--accent);margin-right:5px}
+.card{background:linear-gradient(180deg,color-mix(in srgb,var(--panel2) 32%,var(--panel)),var(--panel));border:2px solid var(--ink-frame);border-radius:var(--r-googie);padding:14px;display:flex;flex-direction:column;gap:10px;overflow:auto;box-shadow:inset 0 1px 0 var(--chrome),var(--shadow)}
+.card h2{margin:0;font-family:var(--display);font-weight:800;font-size:13.5px;letter-spacing:1px;text-transform:uppercase;display:flex;justify-content:space-between;align-items:center;gap:8px;border-bottom:1.5px solid var(--border);padding-bottom:8px}
+.card h4{margin:6px 0 2px;font-family:var(--display);font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:1.4px;color:var(--muted)}
+.card h4::before{content:"+";color:var(--accent);margin-right:5px}
 .mgrid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
-.plainBox{font-size:11.5px;color:var(--text);background:var(--panel2);border:2px solid var(--border);border-left:6px solid var(--accent);border-radius:10px;padding:8px 10px;line-height:1.5}
-.warn{background:color-mix(in srgb,var(--warn) 14%,var(--panel));border:2px solid var(--warn);border-left:6px solid var(--warn);padding:7px 10px;border-radius:10px;font-size:11.5px;font-weight:600}
-.ok{background:color-mix(in srgb,var(--good) 14%,var(--panel));border:2px solid var(--good);border-left:6px solid var(--good);padding:7px 10px;border-radius:10px;font-size:11.5px;font-weight:600}
-svg.chart{width:100%;height:192px;background:var(--chart-bg);border:2px solid var(--ink-frame);border-radius:12px}
-svg.mask{width:100%;height:285px;background:#0a121c;border:2px solid var(--ink-frame);border-radius:12px}
-.cryoRow{display:grid;grid-template-columns:100px 58px 1fr 74px;gap:6px;align-items:center;font:700 11px var(--mono);font-variant-numeric:tabular-nums;padding:6px 0;border-bottom:1.5px dashed var(--border)}
+.plainBox{font-size:11.5px;color:var(--text);background:var(--panel2);border:1.5px solid var(--border);border-left:5px solid var(--accent);border-radius:12px 4px 12px 4px;padding:8px 10px;line-height:1.5}
+.warn{background:color-mix(in srgb,var(--warn) 14%,var(--panel));border:1.5px solid var(--warn);border-left:5px solid var(--warn);padding:7px 10px;border-radius:12px 4px 12px 4px;font-size:11.5px;font-weight:600}
+.ok{background:color-mix(in srgb,var(--good) 14%,var(--panel));border:1.5px solid var(--good);border-left:5px solid var(--good);padding:7px 10px;border-radius:12px 4px 12px 4px;font-size:11.5px;font-weight:600}
+svg.chart{width:100%;height:192px;background:var(--chart-bg);border:1.5px solid var(--ink-frame);border-radius:14px 5px 14px 5px}
+svg.mask{width:100%;height:285px;background:#070E1A;border:1.5px solid var(--ink-frame);border-radius:14px 5px 14px 5px}
+.cryoRow{display:grid;grid-template-columns:100px 58px 1fr 74px;gap:6px;align-items:center;font:700 11px var(--mono);font-variant-numeric:tabular-nums;padding:6px 0;border-bottom:1px dashed var(--border)}
 
-#tip{position:fixed;z-index:120;max-width:295px;background:var(--panel);color:var(--text);border:2.5px solid var(--ink-frame);padding:10px 12px;border-radius:12px;font-size:11.5px;line-height:1.5;pointer-events:none;display:none;box-shadow:5px 5px 0 var(--ink-frame)}
-#tip .tHead{font-weight:800;font-size:11.5px;color:var(--accent);margin-bottom:3px;display:flex;justify-content:space-between;gap:8px;text-transform:uppercase;letter-spacing:.6px}
+#tip{position:fixed;z-index:120;max-width:295px;background:var(--panel);color:var(--text);border:2px solid var(--ink-frame);padding:10px 12px;border-radius:var(--r-googie);font-size:11.5px;line-height:1.5;pointer-events:none;display:none;box-shadow:inset 0 1px 0 var(--chrome),var(--shadow)}
+#tip .tHead{font-family:var(--display);font-weight:800;font-size:11.5px;color:var(--accent);margin-bottom:3px;display:flex;justify-content:space-between;gap:8px;text-transform:uppercase;letter-spacing:.7px}
 #tip .tTag{font-size:9.5px;font-weight:800;background:var(--accent-bg);color:var(--accent);padding:1px 7px;border-radius:999px;text-transform:uppercase;border:1.5px solid color-mix(in srgb,var(--accent) 45%,transparent)}
-#tip .tWhy{margin-top:6px;padding-top:6px;border-top:1.5px dashed var(--border);font-size:11px;color:var(--muted)}
+#tip .tWhy{margin-top:6px;padding-top:6px;border-top:1px dashed var(--border);font-size:11px;color:var(--muted)}
 
-#guideModal,#entModal,#entWarnModal{position:fixed;inset:0;z-index:105;background:color-mix(in srgb,var(--ink-frame) 55%,transparent);backdrop-filter:blur(4px);display:none;place-items:center;padding:20px}
-.modalBox{position:relative;width:min(1040px,95vw);max-height:88vh;background:var(--panel);border:3px solid var(--ink-frame);border-radius:18px;padding:26px 20px 18px;overflow:auto;box-shadow:8px 8px 0 var(--ink-frame)}
-.modalBox::before{content:"";position:absolute;top:0;left:0;right:0;height:6px;border-radius:15px 15px 0 0;background:repeating-linear-gradient(90deg,var(--m1) 0 26px,var(--m2) 0 52px,var(--m3) 0 78px,var(--m4) 0 104px)}
+#guideModal,#entModal,#entWarnModal{position:fixed;inset:0;z-index:105;background:rgba(4,9,18,.72);display:none;place-items:center;padding:20px}
+.modalBox{position:relative;width:min(1040px,95vw);max-height:88vh;background:var(--panel);border:2px solid var(--ink-frame);border-radius:22px 8px 22px 8px;padding:26px 20px 18px;overflow:auto;box-shadow:inset 0 1px 0 var(--chrome),0 20px 48px rgba(0,0,0,.55)}
+.modalBox::before{content:"";position:absolute;top:0;left:0;right:0;height:5px;border-radius:20px 6px 0 0;background:linear-gradient(90deg,var(--m1) 0%,var(--m2) 38%,var(--m3) 72%,var(--m1) 100%)}
 .gCards{display:grid;grid-template-columns:repeat(auto-fill,minmax(235px,1fr));gap:10px;margin-top:8px}
-.gCard{border:2px solid var(--border);border-radius:12px;padding:11px;background:var(--panel2);display:flex;flex-direction:column;gap:5px}
+.gCard{border:1.5px solid var(--border);border-radius:14px 5px 14px 5px;padding:11px;background:var(--panel2);display:flex;flex-direction:column;gap:5px}
 .gCard:hover{border-color:var(--accent)}
 .gCard b{font-size:12px}
 .gCard p{margin:0;font-size:11px;color:var(--muted);line-height:1.45}
-.gSpecs{display:grid;grid-template-columns:1fr 1fr;gap:3px 8px;font:700 10.5px var(--mono);margin-top:4px;padding-top:6px;border-top:2px dashed var(--border)}
-.gRow{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:7px 8px;border-bottom:1.5px solid var(--border);border-radius:8px}
+.gSpecs{display:grid;grid-template-columns:1fr 1fr;gap:3px 8px;font:700 10.5px var(--mono);margin-top:4px;padding-top:6px;border-top:1.5px dashed var(--border)}
+.gRow{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:7px 8px;border-bottom:1px solid var(--border);border-radius:10px}
 .gRow:hover{background:var(--panel2)}
 .warnList{margin:8px 0;padding-left:18px;font-size:11.5px;line-height:1.55}
 .warnList li{margin-bottom:4px}
-.chkRow{display:flex;align-items:flex-start;gap:8px;font-size:11.5px;margin:7px 0;padding:7px 9px;background:var(--panel2);border:2px solid var(--border);border-radius:10px;cursor:pointer}
+.chkRow{display:flex;align-items:flex-start;gap:8px;font-size:11.5px;margin:7px 0;padding:7px 9px;background:var(--panel2);border:1.5px solid var(--border);border-radius:12px 4px 12px 4px;cursor:pointer}
 .chkRow:hover{border-color:var(--accent)}
 
 .est-tag{display:inline-block;font-size:10px;font-weight:800;color:var(--warn);margin-left:4px;text-transform:uppercase;letter-spacing:.5px}
-/* Dark themes: tinted chips get brighter accent text for contrast */
-body[data-theme="uv"] button.on-pill,body[data-theme="uv"] .badge,
-body[data-theme="uv"] .partCard.on,body[data-theme="uv"] .partCard.on small,
-body[data-theme="terminal"] .badge,body[data-theme="tokyo"] .badge,
-body[data-theme="uv"] #matBadge,body[data-theme="terminal"] #matBadge,body[data-theme="tokyo"] #matBadge{color:var(--accent-link)}
-body[data-theme="terminal"] .layerName small{color:#8CBB9A}
-body[data-theme="uv"] .layerName small{color:#B4AECB}
-body[data-theme="tokyo"] .layerName small{color:#9BA5C9}
-/* Dark themes: mute the candy-stripe ribbon so it doesn't fight the palette */
-body[data-theme="terminal"] header::before,body[data-theme="uv"] header::before,body[data-theme="tokyo"] header::before,
-body[data-theme="terminal"] .modalBox::before,body[data-theme="uv"] .modalBox::before,body[data-theme="tokyo"] .modalBox::before{opacity:.5}
-/* Terminal: the stripe becomes a pure green scan bar */
-body[data-theme="terminal"] header::before,body[data-theme="terminal"] .modalBox::before{opacity:1;background:linear-gradient(90deg,#1F9E64,#4AE87E,#8CF5B0,#4AE87E)}
-/* Terminal: legend dots, layer swatches and wire dots join the green ramp */
-body[data-theme="terminal"] .legDot,body[data-theme="terminal"] .layerSwatch,
-body[data-theme="terminal"] .wire span i{filter:grayscale(1) sepia(1) hue-rotate(95deg) saturate(1.8)}
-.exact-box{background:var(--panel2);border:2px solid var(--border);border-radius:10px;padding:9px 10px;font-size:11.5px;line-height:1.5}
+/* Dark themes: tinted chips get high-contrast accent-link text */
+body[data-theme="jetage"] button.on-pill,body[data-theme="jetage"] .badge,
+body[data-theme="jetage"] .partCard.on,body[data-theme="jetage"] .partCard.on small,
+body[data-theme="starlite"] button.on-pill,body[data-theme="starlite"] .badge,
+body[data-theme="starlite"] .partCard.on,body[data-theme="starlite"] .partCard.on small,
+body[data-theme="oscillo"] button.on-pill,body[data-theme="oscillo"] .badge,
+body[data-theme="oscillo"] .partCard.on,body[data-theme="oscillo"] .partCard.on small,
+body[data-theme="chrome"] button.on-pill,body[data-theme="chrome"] .badge,body[data-theme="chrome"] .partCard.on,body[data-theme="chrome"] .partCard.on small,body[data-theme="chrome"] #matBadge,body[data-theme="chrome"] .ctrl label b,body[data-theme="chrome"] #coachCard .cTitle,body[data-theme="chrome"] #tip .tHead,body[data-theme="chrome"] #tip .tTag,
+body[data-theme="jetage"] #matBadge,body[data-theme="starlite"] #matBadge,body[data-theme="oscillo"] #matBadge{color:var(--accent-link)}
+.exact-box{background:var(--panel2);border:1.5px solid var(--border);border-radius:12px 4px 12px 4px;padding:9px 10px;font-size:11.5px;line-height:1.5}
 .exact-grid{display:grid;grid-template-columns:1.2fr 1fr 1fr .9fr;gap:4px 8px;font-family:var(--mono);font-size:11px;margin-top:5px}
 .exact-grid .eh{font-weight:800;color:var(--muted);font-family:inherit;text-transform:uppercase;font-size:10px;letter-spacing:.8px}
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
 }
-@media(max-width:1160px){#benchMode{grid-template-columns:220px 1fr 256px}#matMode,#vnaMode,#labMode{grid-template-columns:1fr}}
+@media(max-width:1160px){#benchMode{grid-template-columns:224px 1fr 258px}#matMode,#vnaMode,#labMode{grid-template-columns:1fr}}
 @media(max-width:768px){
   body{height:auto;min-height:100vh;overflow:auto}
-  header{height:auto;flex-wrap:wrap;padding:5px 10px 4px;gap:6px}
+  header{height:auto;flex-wrap:wrap;padding:6px 10px 6px;gap:6px}
+  header button{min-height:44px}
   .tabs{order:3;width:100%;overflow-x:auto;justify-content:space-between}
-  .tabs button{flex:1;padding:7px 8px;font-size:11px}
+  .tabs button{flex:1;min-height:44px;padding:8px;font-size:11px}
   #msg{order:4;width:100%;white-space:normal;padding:2px 0}
   #benchMode{position:static;display:flex;flex-direction:column;min-height:calc(100vh - 96px)}
   #canvasWrap{order:1;height:52vh;min-height:320px;width:100%}
   #wiresWrap{order:2;min-height:140px;max-height:220px}
-  #rightDock{order:3;border-left:0;border-top:2.5px solid var(--ink-frame);overflow:visible}
-  #leftDock{order:4;border-right:0;border-top:2.5px solid var(--ink-frame);overflow:visible}
+  #rightDock{order:3;border-left:0;border-top:2px solid var(--ink-frame);overflow:visible}
+  #leftDock{order:4;border-right:0;border-top:2px solid var(--ink-frame);overflow:visible}
   #matMode,#vnaMode,#labMode{position:static;min-height:calc(100vh - 96px);overflow:visible}
   #labMain{min-height:320px;height:48vh}
   #topStrip{top:auto;bottom:42px;left:8px;right:8px;transform:none;max-width:none;overflow-x:auto}
@@ -2909,21 +2913,21 @@ body[data-theme="terminal"] .wire span i{filter:grayscale(1) sepia(1) hue-rotate
   #floatInsp{right:8px;left:8px;width:auto;top:auto;bottom:92px}
   select,input,textarea{font-size:16px!important}
 }
-</style></head><body data-theme="tokyo" class="dark">
+</style></head><body data-theme="jetage" class="dark">
 <a href="#mainWorkspace" class="skip-link">Skip to workspace</a>
 
 <header role="banner">
   <div class="brand" title="QAP: Quantum Architectural Processor">
-<svg class="brand-logo" viewBox="0 0 36 36" aria-hidden="true">
-      <rect x="2.5" y="2.5" width="31" height="31" rx="8" fill="var(--panel2)" stroke="var(--border)" stroke-width="1"/>
-      <path d="M25.6 22.8A10.2 10.2 0 1 1 26.8 13.4" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" opacity=".92"/>
-      <path d="M24.2 10.6c1.2 1 2.1 2.2 2.6 3.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" opacity=".5"/>
-      <path d="M18.8 19.6L28.4 28.4" fill="none" stroke="var(--kintsugi)" stroke-width="2.1" stroke-linecap="round"/>
-      <circle cx="15.2" cy="16.4" r="2.1" fill="var(--ent)"/>
-      <circle cx="24.8" cy="25.0" r="1.5" fill="var(--kintsugi)"/>
+    <svg class="brand-logo" viewBox="-48 -48 352 352" aria-hidden="true">
+      <rect x="-44" y="-44" width="344" height="344" rx="56" fill="var(--panel2)" stroke="var(--ink-frame)" stroke-width="14"/>
+      <path fill="var(--text)" d="M60 14h43v43h-43ZM106 14h43v43h-43ZM152 14h43v43h-43ZM14 60h43v43h-43ZM198 60h43v43h-43ZM14 106h43v43h-43ZM198 106h43v43h-43ZM14 152h43v43h-43ZM152 152h43v43h-43ZM60 198h43v43h-43ZM106 198h43v43h-43Z"/>
+      <path fill="var(--accent)" d="M207 193L232 205V234L207 246Z"/>
     </svg>
     <div class="brand-text">
-      <span class="brand-code">QAP</span>
+      <svg class="brand-wordmark" viewBox="0 0 826 256" role="img" aria-label="QAP">
+        <path fill="var(--text)" d="M60 14h43v43h-43ZM106 14h43v43h-43ZM152 14h43v43h-43ZM14 60h43v43h-43ZM198 60h43v43h-43ZM14 106h43v43h-43ZM198 106h43v43h-43ZM14 152h43v43h-43ZM152 152h43v43h-43ZM60 198h43v43h-43ZM106 198h43v43h-43ZM346 14h43v43h-43ZM392 14h43v43h-43ZM438 14h43v43h-43ZM300 60h43v43h-43ZM484 60h43v43h-43ZM300 106h43v43h-43ZM346 106h43v43h-43ZM392 106h43v43h-43ZM438 106h43v43h-43ZM484 106h43v43h-43ZM300 152h43v43h-43ZM484 152h43v43h-43ZM300 198h43v43h-43ZM484 198h43v43h-43ZM586 14h43v43h-43ZM632 14h43v43h-43ZM678 14h43v43h-43ZM724 14h43v43h-43ZM586 60h43v43h-43ZM770 60h43v43h-43ZM586 106h43v43h-43ZM632 106h43v43h-43ZM678 106h43v43h-43ZM724 106h43v43h-43ZM586 152h43v43h-43ZM586 198h43v43h-43Z"/>
+        <path fill="var(--accent)" d="M207 193L232 205V234L207 246Z"/>
+      </svg>
       <span class="brand-sub">Quantum Architectural Processor</span>
     </div>
   </div>
@@ -3249,6 +3253,7 @@ body[data-theme="terminal"] .wire span i{filter:grayscale(1) sepia(1) hue-rotate
       <button id="swOx">f01 vs AlOx</button>
       <button id="swCpw">Z0 vs CPW Gap</button>
       <button id="swGap">T1 vs Pad Gap</button>
+      <button id="swRo">F_ro vs g</button>
     </div>
     <svg id="sweepSvg" class="chart" viewBox="0 0 460 192"></svg>
     <div id="sweepNote" style="font-size:12px;color:var(--muted)">Pick a sweep above to see how fabrication choices affect coherence and impedance.</div>
@@ -3259,6 +3264,8 @@ body[data-theme="terminal"] .wire span i{filter:grayscale(1) sepia(1) hue-rotate
     <div class="mgrid" id="matKpis"></div>
     <h4>Transmon Spectrum: Approx vs Exact Charge-Basis</h4>
     <div id="exactSpecBox" class="exact-box">Loading charge-basis comparison...</div>
+    <h4>Interface Participation (MA / MS / SA) &amp; Dephasing</h4>
+    <div id="ifaceBox" class="exact-box">Loading interface model...</div>
     <h4>Detailed T1 Loss Breakdown</h4>
     <div id="lossBudget"></div>
     <h4>Quantum &amp; 3D-IC DRC</h4>
@@ -3269,22 +3276,26 @@ body[data-theme="terminal"] .wire span i{filter:grayscale(1) sepia(1) hue-rotate
 <!-- ==================== MODE 3: VNA & CRYO LAB ==================== -->
 <section id="vnaMode">
   <div class="card">
-    <h2>Multiplexed VNA |S21(f)|</h2>
-    <svg id="vnaSvg" class="chart" style="height:260px" viewBox="0 0 460 240"></svg>
-    <div id="vnaNote" class="plainBox">Each sharp downward dip is one qubit's microwave readout resonator. Clean separation lets you read all qubits on a single feedline.</div>
+    <h2>Multiplexed VNA |S21(f)| (|0&gt; vs |1&gt;)</h2>
+    <svg id="vnaSvg" class="chart" style="height:205px" viewBox="0 0 460 215"></svg>
+    <h4>Dispersive Doublet Zoom (q0: 2*chi vs kappa)</h4>
+    <svg id="zoomSvg" class="chart" style="height:170px" viewBox="0 0 460 180"></svg>
+    <div id="vnaNote" class="plainBox">Solid orange = |0&gt; resonator dips; dashed alloy = |1&gt; shifted by 2*chi. Wider 2*chi/kappa increases single-shot readout contrast.</div>
   </div>
   <div class="card">
-    <h2>Time-Domain Characterization</h2>
-    <h4>T1 Energy Relaxation</h4>
-    <svg id="t1Svg" class="chart" viewBox="0 0 460 175"></svg>
-    <h4>Ramsey T2* Interference Fringes</h4>
-    <svg id="ramSvg" class="chart" viewBox="0 0 460 175"></svg>
+    <h2>Single-Shot IQ &amp; Time-Domain</h2>
+    <h4>IQ Readout Constellation (|0&gt; vs |1&gt;)</h4>
+    <svg id="iqSvg" class="chart" style="height:185px" viewBox="0 0 460 190"></svg>
+    <div id="roErrBox" class="exact-box"></div>
+    <h4>T1 Relaxation &amp; Ramsey T2* / Hahn Echo T2E</h4>
+    <svg id="t1Svg" class="chart" style="height:132px" viewBox="0 0 460 145"></svg>
+    <svg id="ramSvg" class="chart" style="height:132px" viewBox="0 0 460 145"></svg>
   </div>
   <div class="card">
-    <h2>Dilution Refrigerator Heat Load</h2>
-    <div id="cryoBox"></div>
-    <h4>Processor Benchmark Summary</h4>
+    <h2>Readout &amp; Cryo Diagnostics</h2>
     <div class="mgrid" id="benchKpis"></div>
+    <h4>Dilution Refrigerator Heat Load</h4>
+    <div id="cryoBox"></div>
   </div>
 </section>
 
@@ -3465,16 +3476,23 @@ const getL=id=>S.layers[id]||makeLayer(id);
 const save=()=>hist.push(JSON.stringify(S));
 const say=t=>$("msg").textContent=t;
 
-// ---- Theme Engine: Auto / Paper / Terminal / Nocturne / Slate / Tokyo ----
+// ---- Airbrush & Googie Theme Engine (3 Dark + 2 Vibrant + Auto) ----
 const sysDark=window.matchMedia("(prefers-color-scheme: dark)");
-const THEME_ORDER=["tokyo","acid","terminal","uv","bp","auto"];
-const THEME_META={tokyo:{label:"Tokyo",dark:true},acid:{label:"Paper",dark:false},terminal:{label:"Terminal",dark:true},uv:{label:"Nocturne",dark:true},bp:{label:"Slate",dark:false}};
-let themeMode=localStorage.qa_theme_v14||"tokyo";
-if(themeMode==="light")themeMode="acid";else if(themeMode==="dark")themeMode="tokyo";
-if(!THEME_ORDER.includes(themeMode))themeMode="tokyo";
-function resolveTheme(){return themeMode==="auto"?(sysDark.matches?"tokyo":"acid"):themeMode}
+const THEME_ORDER=["jetage","chrome","starlite","oscillo","miami","sunburst","auto"];
+const THEME_META={
+  jetage:{label:"Noir Chrome",dark:true},
+  chrome:{label:"Alloy Light",dark:false},
+  starlite:{label:"Starlite",dark:true},
+  oscillo:{label:"Cryo Scope",dark:true},
+  miami:{label:"Googie Aqua",dark:false},
+  sunburst:{label:"Sunburst",dark:false}
+};
+let themeMode=localStorage.qa_theme_v16||"jetage";
+if(themeMode==="light")themeMode="chrome";else if(themeMode==="dark")themeMode="jetage";
+if(!THEME_ORDER.includes(themeMode))themeMode="jetage";
+function resolveTheme(){return themeMode==="auto"?(sysDark.matches?"jetage":"chrome"):themeMode}
 function applyTheme(){
-  const t=resolveTheme(),meta=THEME_META[t]||THEME_META.tokyo;
+  const t=resolveTheme(),meta=THEME_META[t]||THEME_META.jetage;
   document.body.dataset.theme=t;
   document.body.classList.toggle("dark",meta.dark);
   $("themeBtn").textContent=themeMode==="auto"?`Auto:${meta.label}`:meta.label;
@@ -3483,9 +3501,45 @@ function applyTheme(){
 }
 $("themeBtn").onclick=()=>{
   themeMode=THEME_ORDER[(THEME_ORDER.indexOf(themeMode)+1)%THEME_ORDER.length];
-  try{localStorage.qa_theme_v14=themeMode}catch(e){}
+  try{localStorage.qa_theme_v16=themeMode}catch(e){}
   applyTheme();
 };
+
+// ---- Client-Side LRU Response Cache & Prefetcher (Faster Retrieval) ----
+const _apiCache=new Map(), _API_MAX=64;
+function _cacheGet(k){
+  if(!_apiCache.has(k))return null;
+  const v=_apiCache.get(k);
+  _apiCache.delete(k); _apiCache.set(k,v);
+  return v;
+}
+function _cachePut(k,v){
+  if(_apiCache.has(k))_apiCache.delete(k);
+  else if(_apiCache.size>=_API_MAX)_apiCache.delete(_apiCache.keys().next().value);
+  _apiCache.set(k,v);
+}
+async function fastPost(url,bodyObj,signal=null){
+  const body=JSON.stringify(bodyObj), key="POST:"+url+":"+body;
+  const hit=_cacheGet(key);
+  if(hit)return hit;
+  const opts={method:"POST",headers:{"Content-Type":"application/json"},body};
+  if(signal)opts.signal=signal;
+  const r=await fetch(url,opts);
+  const d=await r.json();
+  if(!r.ok)throw Error(typeof d.detail==="string"?d.detail:"Request failed");
+  _cachePut(key,d);
+  return d;
+}
+async function fastGet(url){
+  const key="GET:"+url, hit=_cacheGet(key);
+  if(hit)return hit;
+  const r=await fetch(url);
+  const d=await r.json();
+  if(!r.ok)throw Error(typeof d.detail==="string"?d.detail:"Request failed");
+  _cachePut(key,d);
+  return d;
+}
+let _traceCtrl=null;
 if(sysDark.addEventListener) sysDark.addEventListener("change",()=>{if(themeMode==="auto")applyTheme()});
 
 // ---- Tab Switching (4 Integrated Tabs) ----
@@ -3912,9 +3966,9 @@ function initMain3D(){
     ground.position.y=-.16; scene.add(ground);
     gridFine=makeGrid(U/4,0x94b8d0,-.02,.42); scene.add(gridFine);
     gridMajor=makeGrid(U,0x5a8db4,0,.55); scene.add(gridMajor);
-    ghost=new THREE.Mesh(new THREE.CylinderGeometry(.46,.46,.14,24),new THREE.MeshBasicMaterial({color:document.body.dataset.theme==="terminal"?0x3EE96E:0x1570ef,transparent:true,opacity:.45}));
+    ghost=new THREE.Mesh(new THREE.CylinderGeometry(.46,.46,.14,24),new THREE.MeshBasicMaterial({color:document.body.dataset.theme==="oscillo"?0x28F0B4:0xFF6A2B,transparent:true,opacity:.45}));
     ghost.visible=false; scene.add(ghost);
-    viaGhost=new THREE.Mesh(new THREE.CylinderGeometry(.08,.08,1,16),new THREE.MeshBasicMaterial({color:document.body.dataset.theme==="terminal"?0x7FBF6A:0xC98A3E,transparent:true,opacity:.7}));
+    viaGhost=new THREE.Mesh(new THREE.CylinderGeometry(.08,.08,1,16),new THREE.MeshBasicMaterial({color:document.body.dataset.theme==="oscillo"?0xFFC83D:0x1ED8C8,transparent:true,opacity:.7}));
     viaGhost.visible=false; scene.add(viaGhost);
     _GEO={
       qBase:new THREE.CylinderGeometry(.45,.49,.13,6),
@@ -3971,7 +4025,7 @@ function viaOffsetAt(x,y,lo,hi){
   return hasQ ? [0.46, 0.46] : [0, 0];
 }
 
-function tintHex(h){if(document.body.dataset.theme!=="terminal")return h;const c=new THREE.Color(h);const o={h:0,s:0,l:0};c.getHSL(o);c.setHSL(.39,Math.min(.75,o.s*.7),o.l);return c.getHex();}
+function tintHex(h){if(document.body.dataset.theme!=="oscillo")return h;const c=new THREE.Color(h);const o={h:0,s:0,l:0};c.getHSL(o);c.setHSL(.45,Math.min(.78,o.s*.75),o.l);return c.getHex();}
 function addPlatedVia(x,y,lFrom,lTo,viaIndex=-1,isAuto=false){
   const lo=Math.min(lFrom,lTo), hi=Math.max(lFrom,lTo);
   if(lo===hi)return;
@@ -3979,7 +4033,7 @@ function addPlatedVia(x,y,lFrom,lTo,viaIndex=-1,isAuto=false){
   const baseLo=pos(x,y,lo), baseHi=pos(x,y,hi);
   const vx=baseLo.x+ox, vz=baseLo.z+oz;
   const h=baseHi.y-baseLo.y;
-  const viaCol=document.body.dataset.theme==="terminal"?0x2FA864:isAuto?0xB08A3E:0xC9A24B, padCol=document.body.dataset.theme==="terminal"?0x1F7A4A:0xA9742F;
+  const viaCol=document.body.dataset.theme==="oscillo"?0x28F0B4:isAuto?0xF59E0B:0xFBBF24, padCol=document.body.dataset.theme==="oscillo"?0x14B88A:0xD97706;
 
   const barrel=new THREE.Mesh(new THREE.CylinderGeometry(.065,.065,h,16),new THREE.MeshPhongMaterial({color:viaCol,shininess:100,emissive:0x2E1F08,emissiveIntensity:.3}));
   barrel.position.set(vx,(baseLo.y+baseHi.y)/2,vz);
@@ -4017,7 +4071,7 @@ function addFlatTrace(p1,p2,colorHex,edgeIdx=-1,isColliding=false){
   const d=p2.clone().sub(p1), len=d.length();
   if(len<1e-4)return;
   const w=isColliding?.19:.13, h=isColliding?.075:.045;
-  const matOpt=isColliding?{color:document.body.dataset.theme==="terminal"?0xA5E86B:0xC2543B,emissive:document.body.dataset.theme==="terminal"?0x2E5A38:0x7f1d1d,emissiveIntensity:.45,shininess:95}:{color:colorHex,shininess:85};
+  const matOpt=isColliding?{color:document.body.dataset.theme==="oscillo"?0xFF7A90:0xFB7185,emissive:document.body.dataset.theme==="oscillo"?0x591A26:0x7f1d1d,emissiveIntensity:.45,shininess:95}:{color:colorHex,shininess:85};
   const trace=new THREE.Mesh(new THREE.BoxGeometry(w,h,len),new THREE.MeshPhongMaterial(matOpt));
   trace.position.copy(p1).add(p2).multiplyScalar(.5);
   trace.lookAt(p2);
@@ -4028,7 +4082,7 @@ function addFlatTrace(p1,p2,colorHex,edgeIdx=-1,isColliding=false){
 function addManhattanRoute(aPt,bPt,layerId,edgeIdx=-1,isColliding=false){
   const y=layerY(layerId)+.02;
   const u=new THREE.Vector3(aPt.x,y,aPt.z), v=new THREE.Vector3(bPt.x,y,bPt.z);
-  const col=isColliding?(document.body.dataset.theme==="terminal"?0xA5E86B:0xC2543B):tintHex(getL(layerId).hex);
+  const col=isColliding?(document.body.dataset.theme==="oscillo"?0xFF7A90:0xFB7185):tintHex(getL(layerId).hex);
   if(Math.abs(u.x-v.x)<0.05 || Math.abs(u.z-v.z)<0.05){
     addFlatTrace(u,v,col,edgeIdx,isColliding);
   }else{
@@ -4051,7 +4105,7 @@ function chip(){
   disposeGroup(grp); disposeGroup(layerPlanes); disposeGroup(beams); disposeGroup(arrows);
   const isDark=document.body.classList.contains("dark");
   const entC=new THREE.Color((getComputedStyle(document.body).getPropertyValue("--ent")||"#4F6BB5").trim());
-  const isTerm=document.body.dataset.theme==="terminal";
+  const isTerm=document.body.dataset.theme==="oscillo";
   const lHex=L=>{const c=new THREE.Color(L.hex);if(isDark)c.lerp(new THREE.Color(0xffffff),.22);if(isTerm){const h={h:0,s:0,l:0};c.getHSL(h);c.setHSL(.39,Math.min(.75,h.s*.7),h.l);}return c.getHex();};
   const now=T[k], activeGate=k>0?ordered()[k-1]:null;
   const activeQs=new Set(activeGate?activeGate.q:[]);
@@ -4074,7 +4128,7 @@ function chip(){
     if(!layerVis[p[2]])return;
     const L=getL(p[2]);
     const isSel=i===pick||(pend&&pend.w===i), isAct=activeQs.has(i);
-    const padCol=isSel?(document.body.dataset.theme==="terminal"?0xA5E86B:0xC98A3E):isAct?(document.body.dataset.theme==="terminal"?0x4AE87E:0x74A8C2):lHex(L);
+    const padCol=isSel?(document.body.dataset.theme==="oscillo"?0xFFC83D:0xFF6A2B):isAct?(document.body.dataset.theme==="oscillo"?0x28F0B4:0x1ED8C8):lHex(L);
     const pt=posQ(p);
 
     const base=new THREE.Mesh(_GEO.qBase,mat(padCol)); base.userData.sharedGeo=true;
@@ -4402,7 +4456,7 @@ $("codeQiskit").onclick=()=>{codeFmt="qiskit";$("codeQiskit").classList.add("on-
 $("copyCode").onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText($("code").textContent);say("Copied "+codeFmt.toUpperCase()+" code to clipboard.")};
 
 // ---- Simulation, Ket & Entanglement ----
-function phaseColor(r){const deg=((r*180/Math.PI)%360+360)%360;const th=document.body.dataset.theme;if(th==="terminal")return `hsl(140,62%,${(30+deg/360*32).toFixed(0)}%)`;const dk=th==="uv"||th==="tokyo";return `hsl(${deg.toFixed(0)},${dk?42:52}%,${dk?64:52}%)`;}
+function phaseColor(r){const deg=((r*180/Math.PI)%360+360)%360;const th=document.body.dataset.theme;if(th==="oscillo")return `hsl(162,78%,${(36+deg/360*30).toFixed(0)}%)`;const dk=th==="jetage"||th==="starlite";return `hsl(${deg.toFixed(0)},${dk?68:62}%,${dk?62:48}%)`;}
 function bars(res){
   $("out").innerHTML=res.slice(0,12).map(([key,p,ph,idealP])=>`
     <div class="row"><span>|${key}&gt;</span>
@@ -4477,20 +4531,21 @@ async function change(topoChanged=true){
   renderLayerStack(); wires(); chip(); renderCode();
   if(topoChanged) updateMaterials(false);
   const me=++seq, p2=+$("p2q").value;
+  if(_traceCtrl) try{_traceCtrl.abort();}catch(e){}
+  _traceCtrl=new AbortController();
   try{
-    const t=await fetch("/trace",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
+    const u=await fastPost("/trace",{
       qasm:qasm(), engine:$("noise").checked?"noisy":"ideal", edges:S.e, route_on_chip:$("routedSim").checked,
       t1:+$("t1").value, t2:+$("t2").value, p1q:p2/8, p2q:p2, readout:+$("ro").value, zz_mhz:(+$("zz").value)/1000
-    })});
-    const u=await t.json(); if(me!==seq)return;
-    if(!t.ok)throw Error(typeof u.detail==="string"?u.detail:"Invalid circuit");
+    },_traceCtrl.signal);
+    if(me!==seq)return;
     T=u.steps; k=T.length-1; $("step").max=k;
     $("engBadge").textContent=u.trace_mode||"Density";
     $("swapsBadge").textContent=u.unroutable?`${u.swaps} SWAPs · ${u.unroutable} unrouted`:`${u.swaps} SWAP${u.swaps===1?"":"s"}`;
     if(u.unroutable) say(`Warning: ${u.unroutable} 2Q gate(s) span disconnected qubits - wire them or add a VIA.`);
     try{if(matState) localStorage.qa_boot_cache_v1=JSON.stringify({sig:JSON.stringify([S.q,S.e,S.vias,S.g]),mat:matState,trace:u});}catch(e){}
     show();
-  }catch(e){if(me===seq){T=[];k=0;$("step").max=0;$("out").innerHTML="";say(e.message)}}
+  }catch(e){if(e.name!=="AbortError"&&me===seq){T=[];k=0;$("step").max=0;$("out").innerHTML="";say(e.message)}}
 }
 
 // ============================================================================
@@ -4640,10 +4695,10 @@ function plotLab(series,labels,note,errs=null){
     <text x="2" y="136" fill="${sub}" font-size="10" font-family="monospace">${lo.toFixed(2)}</text>`;
   $("labInfo").textContent=note;
 }
-$("labDrag").onclick=async()=>{try{const aq=matState?`&alpha_mhz=${encodeURIComponent(matState.alpha_mhz)}`:""; const d=await (await fetch("/pulse?method=drag"+aq)).json(); plotLab([0,1].map(j=>d.wave.map(w=>w[j])),["I(t)","Q(t)"],`DRAG pulse (alpha=${d.alpha_mhz} MHz): avg gate fidelity ${d.fidelity.toFixed(5)}, leakage ${d.leakage.toExponential(1)}.`)}catch(e){$("labInfo").textContent="Error: "+e.message}};
-$("labGrape").onclick=async()=>{try{const aq=matState?`&alpha_mhz=${encodeURIComponent(matState.alpha_mhz)}`:""; const d=await (await fetch("/pulse?method=grape"+aq)).json(); plotLab([0,1].map(j=>d.wave.map(w=>w[j])),["I(t)","Q(t)"],`Stochastic pulse search (alpha=${d.alpha_mhz} MHz): avg gate fidelity ${d.fidelity.toFixed(5)}, leakage ${d.leakage.toExponential(1)}.`)}catch(e){$("labInfo").textContent="Error: "+e.message}};
-$("labQec").onclick=async()=>{try{const d=await (await fetch("/qec")).json(); plotLab(Object.values(d.curves),Object.keys(d.curves).map(k=>"d="+k),"Repetition QEC logical error rate (d = 1, 3, 5, 7).")}catch(e){$("labInfo").textContent="Error: "+e.message}};
-$("labSurface").onclick=async()=>{try{$("labInfo").textContent="Running Stim + PyMatching surface code (d=3, 5, 7)..."; const d=await (await fetch("/surface")).json(); const keys=Object.keys(d.curves); plotLab(keys.map(k=>d.curves[k]),keys,`Stim + PyMatching rotated surface code (${d.shots} shots/pt, 1-sigma error bars, p=${d.p[0]} to ${d.p[d.p.length-1]}).`,keys.map(k=>d.errors[k]))}catch(e){$("labInfo").textContent="Error: "+e.message}};
+$("labDrag").onclick=async()=>{try{const aq=matState?`&alpha_mhz=${encodeURIComponent(matState.alpha_mhz)}`:""; const d=await fastGet("/pulse?method=drag"+aq); plotLab([0,1].map(j=>d.wave.map(w=>w[j])),["I(t)","Q(t)"],`DRAG pulse (alpha=${d.alpha_mhz} MHz): avg gate fidelity ${d.fidelity.toFixed(5)}, leakage ${d.leakage.toExponential(1)}.`)}catch(e){$("labInfo").textContent="Error: "+e.message}};
+$("labGrape").onclick=async()=>{try{const aq=matState?`&alpha_mhz=${encodeURIComponent(matState.alpha_mhz)}`:""; const d=await fastGet("/pulse?method=grape"+aq); plotLab([0,1].map(j=>d.wave.map(w=>w[j])),["I(t)","Q(t)"],`Stochastic pulse search (alpha=${d.alpha_mhz} MHz): avg gate fidelity ${d.fidelity.toFixed(5)}, leakage ${d.leakage.toExponential(1)}.`)}catch(e){$("labInfo").textContent="Error: "+e.message}};
+$("labQec").onclick=async()=>{try{const d=await fastGet("/qec"); plotLab(Object.values(d.curves),Object.keys(d.curves).map(k=>"d="+k),"Repetition QEC logical error rate (d = 1, 3, 5, 7).")}catch(e){$("labInfo").textContent="Error: "+e.message}};
+$("labSurface").onclick=async()=>{try{$("labInfo").textContent="Running Stim + PyMatching surface code (d=3, 5, 7)..."; const d=await fastGet("/surface"); const keys=Object.keys(d.curves); plotLab(keys.map(k=>d.curves[k]),keys,`Stim + PyMatching rotated surface code (${d.shots} shots/pt, 1-sigma error bars, p=${d.p[0]} to ${d.p[d.p.length-1]}).`,keys.map(k=>d.errors[k]))}catch(e){$("labInfo").textContent="Error: "+e.message}};
 
 const LAB_DEMOS={
   Bell:"OPENQASM 3.0;\nqubit[2] q;\nh q[0];\ncx q[0], q[1];",
@@ -4867,28 +4922,82 @@ function drawMask(d){
 function drawVnaAndCryo(d){
   const cs=getComputedStyle(document.body);
   const axis=cs.getPropertyValue("--chart-axis"), txt=cs.getPropertyValue("--chart-text"), sub=cs.getPropertyValue("--chart-sub");
-  const fx=d.vna.f_ghz, sy=d.vna.s21_db;
-  const x0=fx[0], x1=fx[fx.length-1], ylo=Math.min(-15,...sy), yhi=2;
-  const pts=fx.map((f,i)=>`${40+(f-x0)/Math.max(1e-6,x1-x0)*405},${20+(yhi-sy[i])/Math.max(1,yhi-ylo)*190}`).join(" ");
+  const fx=d.vna.f_ghz, sy0=d.vna.s21_db, sy1=d.vna.s21_db_1||sy0;
+  const x0=fx[0], x1=fx[fx.length-1], ylo=Math.min(-15,...sy0,...sy1), yhi=2;
+  const mapVna=(arr,ys,h,yTop)=>arr.map((f,i)=>`${42+(f-x0)/Math.max(1e-6,x1-x0)*403},${yTop+(yhi-ys[i])/Math.max(1,yhi-ylo)*h}`).join(" ");
+  const pts0=mapVna(fx,sy0,165,24), pts1=mapVna(fx,sy1,165,24);
+  const dipMarks=(d.res_freqs||[]).slice(0,8).map((rf,idx)=>{
+    const xp=42+(rf-x0)/Math.max(1e-6,x1-x0)*403;
+    return `<line x1="${xp.toFixed(1)}" y1="24" x2="${xp.toFixed(1)}" y2="189" stroke="${axis}" stroke-dasharray="2 3" opacity=".45"/><text x="${(xp-6).toFixed(1)}" y="185" fill="${sub}" font-size="9" font-family="monospace">q${idx}</text>`;
+  }).join("");
   $("vnaSvg").innerHTML=`
-    <line x1="40" y1="210" x2="445" y2="210" stroke="${axis}"/><line x1="40" y1="20" x2="40" y2="210" stroke="${axis}"/>
-    <polyline fill="none" stroke="var(--accent)" stroke-width="2.2" points="${pts}"/>
-    <text x="46" y="15" fill="${txt}" font-size="10.5" font-family="monospace">|S21(f)| Multiplexed Readout (${d.n_qubits} dips, min ${Math.min(...sy).toFixed(1)} dB)</text>
-    <text x="40" y="228" fill="${sub}" font-size="10" font-family="monospace">${x0.toFixed(2)} GHz</text>
-    <text x="385" y="228" fill="${sub}" font-size="10" font-family="monospace">${x1.toFixed(2)} GHz</text>`;
+    <line x1="42" y1="189" x2="445" y2="189" stroke="${axis}"/><line x1="42" y1="24" x2="42" y2="189" stroke="${axis}"/>
+    ${dipMarks}
+    <polyline fill="none" stroke="var(--ent)" stroke-width="1.8" stroke-dasharray="4 3" points="${pts1}"/>
+    <polyline fill="none" stroke="var(--accent)" stroke-width="2.1" points="${pts0}"/>
+    <text x="46" y="15" fill="${txt}" font-size="10.5" font-family="monospace">|S21(f)| ${d.n_qubits} Resonators (QL=${Math.round(d.q_tot||0)}, k/2pi=${d.kappa_mhz} MHz)</text>
+    <text x="4" y="32" fill="${sub}" font-size="9.5" font-family="monospace">0 dB</text>
+    <text x="2" y="188" fill="${sub}" font-size="9.5" font-family="monospace">${ylo.toFixed(0)}dB</text>
+    <text x="42" y="206" fill="${sub}" font-size="10" font-family="monospace">${x0.toFixed(3)} GHz</text>
+    <text x="372" y="206" fill="${sub}" font-size="10" font-family="monospace">${x1.toFixed(3)} GHz</text>`;
 
+  // Dispersive Doublet Zoom around q0
+  if($("zoomSvg") && d.vna.f_zoom_ghz){
+    const fz=d.vna.f_zoom_ghz, z0=d.vna.s21_zoom_0, z1=d.vna.s21_zoom_1;
+    const zx0=fz[0], zx1=fz[fz.length-1], zlo=Math.min(-15,...z0,...z1), zhi=2;
+    const zp=(ys)=>fz.map((f,i)=>`${42+(f-zx0)/Math.max(1e-6,zx1-zx0)*403},${24+(zhi-ys[i])/Math.max(1,zhi-zlo)*130}`).join(" ");
+    $("zoomSvg").innerHTML=`
+      <line x1="42" y1="154" x2="445" y2="154" stroke="${axis}"/><line x1="42" y1="24" x2="42" y2="154" stroke="${axis}"/>
+      <polyline fill="none" stroke="var(--ent)" stroke-width="2.1" stroke-dasharray="5 3" points="${zp(z1)}"/>
+      <polyline fill="none" stroke="var(--accent)" stroke-width="2.3" points="${zp(z0)}"/>
+      <text x="46" y="15" fill="${txt}" font-size="10.5" font-family="monospace">2*chi/2pi = ${(2*Math.abs(d.chi_mhz)).toFixed(2)} MHz  |  2|chi|/kappa = ${d.readout_metrics.two_chi_over_kappa}</text>
+      <text x="315" y="38" fill="var(--accent)" font-size="10" font-family="monospace">&#9644; |0&gt;</text>
+      <text x="368" y="38" fill="var(--ent)" font-size="10" font-family="monospace">- - |1&gt;</text>
+      <text x="42" y="170" fill="${sub}" font-size="9.5" font-family="monospace">${zx0.toFixed(4)} GHz</text>
+      <text x="366" y="170" fill="${sub}" font-size="9.5" font-family="monospace">${zx1.toFixed(4)} GHz</text>`;
+  }
+
+  // Single-Shot IQ Constellation
+  const rm=d.readout_metrics;
+  if($("iqSvg") && rm){
+    const span=Math.max(4.5, rm.sep_half+2.8);
+    const ix=v=>230+(v/span)*185, iy=v=>96-(v/span)*70;
+    const c0=rm.iq0.map(([x,y])=>`<circle cx="${ix(x).toFixed(1)}" cy="${iy(y).toFixed(1)}" r="2.7" fill="var(--accent)" opacity=".82"/>`).join("");
+    const c1=rm.iq1.map(([x,y])=>`<circle cx="${ix(x).toFixed(1)}" cy="${iy(y).toFixed(1)}" r="2.7" fill="var(--ent)" opacity=".82"/>`).join("");
+    $("iqSvg").innerHTML=`
+      <line x1="35" y1="96" x2="435" y2="96" stroke="${axis}" opacity=".55"/>
+      <line x1="230" y1="22" x2="230" y2="174" stroke="var(--warn)" stroke-width="1.6" stroke-dasharray="4 3"/>
+      ${c0}${c1}
+      <circle cx="${ix(-rm.sep_half).toFixed(1)}" cy="96" r="5" fill="none" stroke="var(--accent)" stroke-width="2"/>
+      <circle cx="${ix(rm.sep_half).toFixed(1)}" cy="96" r="5" fill="none" stroke="var(--ent)" stroke-width="2"/>
+      <text x="12" y="15" fill="${txt}" font-size="10.5" font-family="monospace">IQ Plane (F_ro=${rm.fidelity_pct}%, SNR=${rm.snr}, n_ro=${rm.n_ro}/${rm.n_crit} n_crit)</text>
+      <text x="12" y="182" fill="var(--accent)" font-size="10" font-family="monospace">&#9679; |0&gt; ground</text>
+      <text x="180" y="182" fill="var(--warn)" font-size="10" font-family="monospace">threshold</text>
+      <text x="345" y="182" fill="var(--ent)" font-size="10" font-family="monospace">&#9679; |1&gt; excited</text>`;
+    if($("roErrBox")){
+      $("roErrBox").innerHTML=`<b>Readout Error Budget (${rm.tau_ro_ns} ns pulse, eta=0.45):</b> Separation <b>${rm.err_sep_pct}%</b> &middot; T1 decay <b>${rm.err_t1_pct}%</b> &middot; Thermal <b>${rm.err_th_pct}%</b> &rarr; <b>F_ro = ${rm.fidelity_pct}%</b>`;
+    }
+  }
+
+  // Time-Domain T1 + Ramsey T2* / Hahn Echo T2E
   const tx=d.traces.t_us;
-  const plotCurve=(svgId,ys,col,title)=>{
-    const p=ys.map((v,i)=>`${38+i*405/(ys.length-1)},${150-v*125}`).join(" ");
-    $(svgId).innerHTML=`
-      <line x1="38" y1="150" x2="443" y2="150" stroke="${axis}"/><line x1="38" y1="20" x2="38" y2="150" stroke="${axis}"/>
-      <polyline fill="none" stroke="${col}" stroke-width="2.2" points="${p}"/>
-      <text x="44" y="16" fill="${txt}" font-size="10.5" font-family="monospace">${title}</text>
-      <text x="38" y="166" fill="${sub}" font-size="10" font-family="monospace">0 us</text>
-      <text x="395" y="166" fill="${sub}" font-size="10" font-family="monospace">${tx[tx.length-1]} us</text>`;
-  };
-  plotCurve("t1Svg",d.traces.t1,"var(--good)",`T1 = ${d.t1_us} us`);
-  plotCurve("ramSvg",d.traces.ramsey,"var(--warn)",`Ramsey T2* = ${d.t2_us} us`);
+  const pT1=d.traces.t1.map((v,i)=>`${38+i*405/(d.traces.t1.length-1)},${124-v*98}`).join(" ");
+  $("t1Svg").innerHTML=`
+    <line x1="38" y1="124" x2="443" y2="124" stroke="${axis}"/><line x1="38" y1="22" x2="38" y2="124" stroke="${axis}"/>
+    <polyline fill="none" stroke="var(--good)" stroke-width="2.2" points="${pT1}"/>
+    <text x="44" y="15" fill="${txt}" font-size="10.5" font-family="monospace">T1 Relaxation = ${d.t1_us} us (Bulk ${d.t1_bulk_us} / Surf ${d.t1_surf_us} / Purc ${d.t1_purcell_us} us)</text>
+    <text x="38" y="139" fill="${sub}" font-size="9.5" font-family="monospace">0 us</text>
+    <text x="395" y="139" fill="${sub}" font-size="9.5" font-family="monospace">${tx[tx.length-1]} us</text>`;
+
+  const pRam=d.traces.ramsey.map((v,i)=>`${38+i*405/(d.traces.ramsey.length-1)},${124-v*98}`).join(" ");
+  const pEcho=(d.traces.echo||[]).map((v,i)=>`${38+i*405/(d.traces.echo.length-1)},${124-v*98}`).join(" ");
+  $("ramSvg").innerHTML=`
+    <line x1="38" y1="124" x2="443" y2="124" stroke="${axis}"/><line x1="38" y1="22" x2="38" y2="124" stroke="${axis}"/>
+    ${pEcho?`<polyline fill="none" stroke="var(--ent)" stroke-width="1.8" stroke-dasharray="4 3" points="${pEcho}"/>`:""}
+    <polyline fill="none" stroke="var(--accent)" stroke-width="2.1" points="${pRam}"/>
+    <text x="44" y="15" fill="${txt}" font-size="10.5" font-family="monospace">Ramsey T2* = ${d.t2_us} us  |  Hahn Echo T2E = ${d.t2_echo_us} us</text>
+    <text x="38" y="139" fill="${sub}" font-size="9.5" font-family="monospace">0 us</text>
+    <text x="395" y="139" fill="${sub}" font-size="9.5" font-family="monospace">${tx[tx.length-1]} us</text>`;
 
   $("cryoBox").innerHTML=d.cryo_stages.map(s=>{
     const pct=Math.min(100,(s.load_uw/s.cap_uw)*100);
@@ -4896,6 +5005,8 @@ function drawVnaAndCryo(d){
   }).join("");
 
   $("benchKpis").innerHTML=[
+    ["Readout F_ro",(rm?rm.fidelity_pct:99)+"%"],["IQ SNR",rm?rm.snr:"-"],
+    ["2|chi|/kappa",rm?rm.two_chi_over_kappa:"-"],["Crit Photons",rm?rm.n_crit:"-"],
     ["Quantum Vol (est.)",`2^${d.qv_log2} (${1<<d.qv_log2})`],["QEC p2Q/pth",d.qec_ratio+"x"],
     ["Wafer Yield (est.)",d.yield_pct+"%"],["VIA Parasitic L",d.via_l_total_ph+" pH"],
   ].map(([k,v])=>`<div class="kpi"><small>${k}</small><b>${v}</b></div>`).join("");
@@ -4923,6 +5034,12 @@ function applyMaterialData(d, syncSim=false, triggerTrace=true){
         <span>f01</span><b>${d.f01_approx_ghz} GHz</b><b>${d.f01_exact_ghz} GHz</b><span>${dfSign}${d.f01_diff_mhz} MHz</span>
         <span>alpha</span><b>${d.alpha_approx_mhz} MHz</b><b>${d.alpha_exact_mhz} MHz</b><span>${daSign}${d.alpha_diff_mhz} MHz</span>
       </div>`;
+  }
+  if($("ifaceBox") && d.p_interfaces){
+    const pi=d.p_interfaces;
+    $("ifaceBox").innerHTML=`
+      <div><b>TLS Participation:</b> MA <b>${pi.ma_ppm} ppm</b> &middot; MS <b>${pi.ms_ppm} ppm</b> &middot; SA <b>${pi.sa_ppm} ppm</b> (tanh sat=${pi.tls_sat})</div>
+      <div><b>Dephasing:</b> T_phi=<b>${d.t_phi_us} us</b> &middot; T2E=<b>${d.t2_echo_us} us</b> &middot; n_th=<b>${d.n_th_res}</b> &middot; eps0=<b>${d.charge_disp_mhz} MHz</b></div>`;
   }
 
   const invTot=(1/d.t1_bulk_us)+(1/d.t1_surf_us)+(d.t1_via_us<1e8?1/d.t1_via_us:0)+(1/d.t1_purcell_us)+(1/d.t1_qp_us);
@@ -4965,8 +5082,7 @@ async function updateMaterials(syncSim=false){
   if(_matCtrl) try{_matCtrl.abort();}catch(e){}
   _matCtrl=new AbortController();
   try{
-    const r=await fetch("/materials",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(matPayload()),signal:_matCtrl.signal});
-    const d=await r.json();
+    const d=await fastPost("/materials",matPayload(),_matCtrl.signal);
     applyMaterialData(d, syncSim, true);
   }catch(e){if(e.name!=="AbortError") console.error(e);}
 }
@@ -4991,8 +5107,7 @@ $("autoTune").onclick=()=>{
 async function runSweep(kind){
   const cs=getComputedStyle(document.body);
   const axis=cs.getPropertyValue("--chart-axis"), txt=cs.getPropertyValue("--chart-text"), sub=cs.getPropertyValue("--chart-sub");
-  const r=await fetch("/materials/sweep?kind="+kind,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(matPayload())});
-  const d=await r.json();
+  const d=await fastPost("/materials/sweep?kind="+kind,matPayload());
   const xs=d.x, ys=d.y, lo=Math.min(...ys), hi=Math.max(...ys), span=hi-lo||1;
   const pts=ys.map((v,i)=>`${42+i*400/(ys.length-1)},${162-(v-lo)/span*136}`).join(" ");
   $("sweepSvg").innerHTML=`
@@ -5006,7 +5121,7 @@ async function runSweep(kind){
   $("sweepNote").textContent=d.note;
 }
 $("swTemp").onclick=()=>runSweep("temp"); $("swOx").onclick=()=>runSweep("ox");
-$("swCpw").onclick=()=>runSweep("cpw"); $("swGap").onclick=()=>runSweep("gap");
+$("swCpw").onclick=()=>runSweep("cpw"); $("swGap").onclick=()=>runSweep("gap"); if($("swRo"))$("swRo").onclick=()=>runSweep("readout");
 $("applyMat").onclick=()=>{syncedMatOnce=true;updateMaterials(true);setTab("bench");say("Synced material stack & VIA physics to 3D chip.")};
 $("maskLayer").onchange=()=>{if(matState)drawMask(matState)};
 $("viaTech").onchange=()=>updateMaterials(false);
@@ -5137,7 +5252,7 @@ const HELP={
  "[data-t=iswap]":["iSWAP Gate","2Q Gate","Swaps two qubits and adds a 90-degree phase.","Natural capacitive-coupler interaction."],
  "[data-t=rzz]":["RZZ Interaction","2Q Gate","Adds phase based on whether two qubits match.","Core QAOA building block."],
  "#tabLab":["Code Lab (Up to 100Q)","Tab","Write and run OpenQASM 3.0 circuits up to 64Q (MPS) or 100Q (Stabilizer), plus DRAG pulses and QEC curves.","No page reload - import your 3D chip circuit in one click."],
- "#themeBtn":["Theme Cycle: Paper / Terminal / Nocturne / Slate / Tokyo","UI","Cycles Auto (follows OS) -> PAPER (punchy cream, vermilion + royal blue) -> TERMINAL (green text, everything else black) -> NOCTURNE (black stage, punchy violet + electric cyan) -> SLATE (crisp gray-blue, strong blue + burnt orange) -> TOKYO (Tokyo Night navy, blue/cyan/purple).","Every panel, chart, gate chip, entanglement meter and the 3D scene re-themes instantly; your pick is remembered."],
+ "#themeBtn":["Airbrush & Googie Themes","UI","Cycles Noir Chrome (default dark: solid black + #A2AAAD + #E0591F orange) -> Alloy Light (default light: #A2AAAD + solid black + #E0591F orange) -> Starlite -> Cryo Scope -> Googie Aqua -> Sunburst -> Auto.","Every panel, airbrush gradient, chart, gate chip, and 3D scene re-themes instantly; your pick is remembered."],
  "#coachToggle":["Interactive Lessons","Learn","Opens or hides the step-by-step coach that teaches entanglement, 3D VIAs, and materials.","Watches your real clicks and guides each step."],
  "#entBanner":["Blue Quantum Entanglement Bar","Quantum Physics","Live meter of peak qubit entanglement (0-100%), Wootters Concurrence C, and Horodecki CHSH Bell score S.","When CHSH S > 2.00, your circuit violates Bell's inequality and proves true quantum nonlocality."],
  "#mPurcell":["Bandpass Purcell Filter","Readout Physics","Blocks microwave decay at the qubit frequency while letting readout photons pass, cutting Purcell loss by ~18x.","Used on modern Google Sycamore/Willow and IBM Heron chips to boost T1."],
@@ -5224,9 +5339,7 @@ async function openGuide(){
   const modal=$("guideModal"), box=$("guideBox");
   modal.style.display="grid"; box.innerHTML="Evaluating all 64 substrate/superconductor combinations...";
   try{
-    const r=await fetch("/materials/guide",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(matPayload())});
-    if(!r.ok)throw 0;
-    const d=await r.json();
+    const d=await fastPost("/materials/guide",matPayload());
     box.innerHTML=`
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
         <div><h2 style="margin:0;font-size:17px">Plain-Language Material Science Guide</h2>
@@ -5265,14 +5378,19 @@ async function openGuide(){
 }
 $("guideBtn").onclick=openGuide;
 $("guideModal").onclick=e=>{if(e.target===$("guideModal"))$("guideModal").style.display="none"};
+// Hover-intent prefetch for instant modal/tab retrieval
+let _prefetchedGuide=false, _prefetchedQec=false;
+if($("guideBtn")) $("guideBtn").addEventListener("pointerenter",()=>{if(!_prefetchedGuide){_prefetchedGuide=true;fastPost("/materials/guide",matPayload()).catch(()=>{});}},{passive:true});
+if($("tabLab")) $("tabLab").addEventListener("pointerenter",()=>{if(!_prefetchedQec){_prefetchedQec=true;fastGet("/qec").catch(()=>{});}},{passive:true});
 
 function applySubstrateVisuals(){
-  const on=document.body.classList.contains("dark");
+  const on=document.body.classList.contains("dark"), th=document.body.dataset.theme;
   if(HAS_3D){
-    if(document.body.dataset.theme==="terminal"){ground.material.color.set(0x0A170D);if(ghost)ghost.material.color.set(0x3EE96E);if(viaGhost)viaGhost.material.color.set(0x7FBF6A);}
-    else if(matState) ground.material.color.set(on?matState.substrate.color_dark:matState.substrate.color_3d);
-    else ground.material.color.set(on?0x102130:0xc8e3f8);
-    const g={terminal:[0x24402E,0x355943],uv:[0x302A48,0x4A4170],acid:[0xA8B4C4,0x7A93B4],bp:[0x9DB6DA,0x6D89B8],tokyo:[0x2A3049,0x444E75]}[document.body.dataset.theme]||(on?[0x1e3a52,0x336385]:[0x94b8d0,0x5a8db4]);
+    const gCols={jetage:0x0B0C0E,chrome:0x969EA1,starlite:0x1E1138,oscillo:0x08211B,miami:0xC2ECE6,sunburst:0xF4DDB0};
+    if(th==="oscillo"){ground.material.color.set(0x08211B);if(ghost)ghost.material.color.set(0x28F0B4);if(viaGhost)viaGhost.material.color.set(0xFFC83D);}
+    else if(matState){ground.material.color.set(th==="jetage"?0x0B0C0E:th==="chrome"?0x9AA2A5:(on?matState.substrate.color_dark:matState.substrate.color_3d));if(ghost)ghost.material.color.set(0xE0591F);if(viaGhost)viaGhost.material.color.set(0xA2AAAD);}
+    else ground.material.color.set(gCols[th]||(on?0x0F1C33:0xC2ECE6));
+    const g={jetage:[0x2A2E30,0xA2AAAD],chrome:[0x6C7377,0x141618],starlite:[0x3B2461,0x6B47A6],oscillo:[0x1B4A40,0x2E7D6C],miami:[0x84C4BC,0x2E8C89],sunburst:[0xD4B07A,0xA87A40]}[th]||(on?[0x2A2E30,0xA2AAAD]:[0x6C7377,0x141618]);
     gridFine.material.color.set(g[0]); gridMajor.material.color.set(g[1]);
     scheduleChip();
   }else{drawPreview2D();}
@@ -5346,102 +5464,121 @@ say("Click ENT (like X or Y) to entangle any two qubits with a full change previ
 </script></body></html>
 """
 
+
+
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>QAP Code Lab: Quantum Architectural Processor</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%22-48%20-48%20352%20352%22%3E%3Crect%20x%3D%22-48%22%20y%3D%22-48%22%20width%3D%22352%22%20height%3D%22352%22%20rx%3D%2248%22%20fill%3D%22%23141618%22%2F%3E%3Cpath%20fill%3D%22%23F4F4F1%22%20d%3D%22M60%2014h43v43h-43ZM106%2014h43v43h-43ZM152%2014h43v43h-43ZM14%2060h43v43h-43ZM198%2060h43v43h-43ZM14%20106h43v43h-43ZM198%20106h43v43h-43ZM14%20152h43v43h-43ZM152%20152h43v43h-43ZM60%20198h43v43h-43ZM106%20198h43v43h-43Z%22%2F%3E%3Cpath%20fill%3D%22%23E0591F%22%20d%3D%22M207%20193L232%20205V234L207%20246Z%22%2F%3E%3C%2Fsvg%3E">
 <style>
 *{box-sizing:border-box}
 :root{
   --mono:"JetBrains Mono","Cascadia Code","Fira Code",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
-  --display:"Archivo Black","Segoe UI Black","Arial Black","JetBrains Mono","Cascadia Code",ui-monospace,monospace;
+  --display:"Futura","Century Gothic","Avant Garde","Trebuchet MS","Segoe UI",sans-serif;
   --serif:var(--display);
-  --bg:#F9F4E6;--panel:#FFFFFF;--panel2:#F4EBD5;--border:#D8CDB2;--ink-frame:#1A1610;
-  --text:#1A1610;--muted:#6E6553;--accent:#E04326;--accent-bg:#FCD9CC;--accent-fg:#FFFFFF;--accent-link:#B93317;
-  --code:#1F1B14;--code-fg:#F2ECDD;--kintsugi:#C98A1E;--via:#C07A1D;--ent:#2F52C2;--ent-fg:#FFFFFF;
-  --good:#2E9E52;--warn:#D98E04;--bad:#D23B2F;--canvas:#F0E9D5;
-  --chart-axis:#968C74;--chart-text:#1A1610;--chart-sub:#6E6553;
-  --shadow:4px 4px 0 var(--ink-frame);--shadow-sm:2px 2px 0 var(--ink-frame);
-  --m1:#E04326;--m2:#2F52C2;--m3:#2E9E52;--m4:#D98E04;
-}
-body[data-theme="terminal"]{
-  --bg:#050806;--panel:#0A0F0B;--panel2:#0E150F;--border:#1E2B21;--ink-frame:#2E4A38;
-  --text:#3EE96E;--muted:#5FA872;--accent:#3EE96E;--accent-bg:#0E2415;--accent-fg:#04130A;--accent-link:#66F092;
-  --code:#030604;--code-fg:#39D867;--kintsugi:#A5E86B;--via:#7FBF6A;--ent:#4AE87E;--ent-fg:#04130A;
-  --good:#3EE96E;--warn:#A5E86B;--bad:#1F9E58;--canvas:#080D09;
-  --chart-axis:#2F5238;--chart-text:#3EE96E;--chart-sub:#5FA872;
-  --shadow:4px 4px 0 #000;--shadow-sm:2px 2px 0 #000;
-  --m1:#3EE96E;--m2:#4AE87E;--m3:#A5E86B;--m4:#1F9E58;
+  --bg:#000000;--panel:#0D0E10;--panel2:#16181B;--border:#636A6E;--ink-frame:#A2AAAD;
+  --text:#F4F4F1;--muted:#A2AAAD;--accent:#E0591F;--accent-bg:#2E1206;--accent-fg:#000000;--accent-link:#FF8552;
+  --code:#000000;--code-fg:#F4F4F1;--kintsugi:#E0591F;--via:#E0591F;--ent:#D0D6D9;--ent-fg:#000000;
+  --good:#34D399;--warn:#FBBF24;--bad:#FB7185;--canvas:#070809;
+  --chart-axis:#636A6E;--chart-text:#F4F4F1;--chart-sub:#A2AAAD;
+  --chrome:rgba(162,170,173,.28);
+  --air1:rgba(224,89,31,.18);--air2:rgba(162,170,173,.14);
+  --shadow:0 10px 28px rgba(0,0,0,.78),0 2px 0 var(--ink-frame);
+  --shadow-sm:0 4px 12px rgba(0,0,0,.62),0 1px 0 var(--ink-frame);
+  --m1:#E0591F;--m2:#A2AAAD;--m3:#F4F4F1;--m4:#636A6E;
+  --r-googie:18px 6px 18px 6px;--r-btn:14px 5px 14px 5px;
   color-scheme:dark;
 }
-body[data-theme="uv"]{
-  --bg:#0B0910;--panel:#120F1A;--panel2:#191525;--border:#2B2440;--ink-frame:#453B66;
-  --text:#EBE7F7;--muted:#9C95BE;--accent:#9B6BFF;--accent-bg:#2A2050;--accent-fg:#0F0A1E;--accent-link:#C4A8FF;
-  --code:#07050D;--code-fg:#D9D2F0;--kintsugi:#E5B567;--via:#C08A4E;--ent:#22D3EE;--ent-fg:#04202A;
-  --good:#5BBF8A;--warn:#E5B567;--bad:#F16D7E;--canvas:#110E18;
-  --chart-axis:#4A4170;--chart-text:#EBE7F7;--chart-sub:#9C95BE;
-  --shadow:4px 4px 0 #030208;--shadow-sm:2px 2px 0 #030208;
-  --m1:#9B6BFF;--m2:#22D3EE;--m3:#E5B567;--m4:#F16D7E;
+body[data-theme="chrome"]{
+  --bg:#A2AAAD;--panel:#F2F4F5;--panel2:#DCE0E2;--border:#4B5256;--ink-frame:#000000;
+  --text:#000000;--muted:#262A2C;--accent:#E0591F;--accent-bg:#F7DDD1;--accent-fg:#000000;--accent-link:#993207;
+  --code:#000000;--code-fg:#F4F4F1;--kintsugi:#993207;--via:#993207;--ent:#141618;--ent-fg:#F4F4F1;
+  --good:#116B43;--warn:#8A4F00;--bad:#B51F1F;--canvas:#A2AAAD;
+  --chart-axis:#4B5256;--chart-text:#000000;--chart-sub:#262A2C;
+  --chrome:rgba(255,255,255,.85);
+  --air1:rgba(224,89,31,.16);--air2:rgba(255,255,255,.32);
+  --shadow:0 8px 22px rgba(0,0,0,.20),0 2px 0 #000000;
+  --shadow-sm:0 3px 10px rgba(0,0,0,.16),0 1px 0 #000000;
+  --m1:#E0591F;--m2:#000000;--m3:#A2AAAD;--m4:#4B5256;
+  color-scheme:light;
+}
+body[data-theme="starlite"]{
+  --bg:#120A1E;--panel:#1B1030;--panel2:#251740;--border:#48306E;--ink-frame:#8A66BF;
+  --text:#FAF2FF;--muted:#C8B3E6;--accent:#FF4D8D;--accent-bg:#40142A;--accent-fg:#120309;--accent-link:#FF94BA;
+  --code:#0D0717;--code-fg:#EFE3FF;--kintsugi:#FCD34D;--via:#F59E0B;--ent:#A8F03C;--ent-fg:#0D1A02;
+  --good:#4ADE80;--warn:#FCD34D;--bad:#FF6B8B;--canvas:#170D28;
+  --chart-axis:#6C4D9C;--chart-text:#FAF2FF;--chart-sub:#C8B3E6;
+  --chrome:rgba(255,230,255,.17);
+  --air1:rgba(255,77,141,.18);--air2:rgba(168,240,60,.12);
+  --m1:#FF4D8D;--m2:#A8F03C;--m3:#FCD34D;--m4:#8A66BF;
   color-scheme:dark;
 }
-body[data-theme="bp"]{
-  --bg:#E8EEF4;--panel:#FDFEFF;--panel2:#DFE8F1;--border:#AFC0CF;--ink-frame:#1F3D59;
-  --text:#16283A;--muted:#4E6579;--accent:#D4560F;--accent-bg:#FADFD0;--accent-fg:#FFFFFF;--accent-link:#A8430B;
-  --code:#16242F;--code-fg:#D6E2EC;--kintsugi:#B07A1E;--via:#B07A1E;--ent:#1D5CB8;--ent-fg:#FFFFFF;
-  --good:#2F855A;--warn:#C08A1E;--bad:#C2403A;--canvas:#DCE5EE;
-  --chart-axis:#7F93A8;--chart-text:#16283A;--chart-sub:#4E6579;
-  --shadow:4px 4px 0 var(--ink-frame);--shadow-sm:2px 2px 0 var(--ink-frame);
-  --m1:#D4560F;--m2:#1D5CB8;--m3:#2F855A;--m4:#1F3D59;
-}
-body[data-theme="tokyo"]{
-  --bg:#16161E;--panel:#1D1F2E;--panel2:#262A3E;--border:#3B4261;--ink-frame:#565F89;
-  --text:#C0CAF5;--muted:#7E87A8;--accent:#7AA2F7;--accent-bg:#2A3153;--accent-fg:#101223;--accent-link:#A9BFFF;
-  --code:#0F1017;--code-fg:#B4BEE8;--kintsugi:#E0AF68;--via:#FF9E64;--ent:#7DCFFF;--ent-fg:#0A1C2B;
-  --good:#9ECE6A;--warn:#E0AF68;--bad:#F7768E;--canvas:#1B1C28;
-  --chart-axis:#4C5570;--chart-text:#C0CAF5;--chart-sub:#7E87A8;
-  --shadow:4px 4px 0 #0A0B12;--shadow-sm:2px 2px 0 #0A0B12;
-  --m1:#7AA2F7;--m2:#7DCFFF;--m3:#BB9AF7;--m4:#FF9E64;
+body[data-theme="oscillo"]{
+  --bg:#05120F;--panel:#0A1F1B;--panel2:#102B26;--border:#24544A;--ink-frame:#499686;
+  --text:#E6FFF7;--muted:#9AD6C5;--accent:#28F0B4;--accent-bg:#0B3328;--accent-fg:#031A12;--accent-link:#6BFFCF;
+  --code:#030D0B;--code-fg:#CCFFEF;--kintsugi:#FFD15C;--via:#F5B731;--ent:#FFC83D;--ent-fg:#1C1300;
+  --good:#34F5B8;--warn:#FFD15C;--bad:#FF7A90;--canvas:#071A16;
+  --chart-axis:#397D6E;--chart-text:#E6FFF7;--chart-sub:#9AD6C5;
+  --chrome:rgba(180,255,235,.16);
+  --air1:rgba(40,240,180,.16);--air2:rgba(255,200,61,.12);
+  --m1:#28F0B4;--m2:#FFC83D;--m3:#499686;--m4:#34F5B8;
   color-scheme:dark;
 }
-body{margin:0;display:grid;grid-template-columns:400px 1fr;height:100vh;background:var(--bg);color:var(--text);font:12.5px/1.5 var(--mono);
-  background-image:radial-gradient(color-mix(in srgb,var(--ink-frame) 9%,transparent) 1.3px,transparent 1.3px),radial-gradient(color-mix(in srgb,var(--accent) 7%,transparent) 1.3px,transparent 1.3px);
-  background-size:26px 26px,26px 26px;background-position:0 0,13px 13px}
-body[data-theme="terminal"]{background-image:repeating-linear-gradient(0deg,rgba(62,233,110,.045) 0 1px,transparent 1px 4px)}
-body[data-theme="tokyo"]{background-image:radial-gradient(color-mix(in srgb,var(--ink-frame) 14%,transparent) 1.3px,transparent 1.3px),radial-gradient(color-mix(in srgb,var(--accent) 10%,transparent) 1.3px,transparent 1.3px);
-  background-size:26px 26px,26px 26px;background-position:0 0,13px 13px}
-body[data-theme="uv"]{background-image:radial-gradient(color-mix(in srgb,var(--ink-frame) 11%,transparent) 1.3px,transparent 1.3px),radial-gradient(color-mix(in srgb,var(--accent) 9%,transparent) 1.3px,transparent 1.3px);
-  background-size:26px 26px,26px 26px;background-position:0 0,13px 13px}
-body[data-theme="bp"]{background-image:linear-gradient(color-mix(in srgb,var(--ink-frame) 13%,transparent) 1px,transparent 1px),linear-gradient(90deg,color-mix(in srgb,var(--ink-frame) 13%,transparent) 1px,transparent 1px);
-  background-size:22px 22px,22px 22px}
-body::before{content:"";position:fixed;top:0;left:0;right:0;height:6px;z-index:50;background:repeating-linear-gradient(90deg,var(--m1) 0 26px,var(--m2) 0 52px,var(--m3) 0 78px,var(--m4) 0 104px)}
+body[data-theme="miami"]{
+  --bg:#E4FAF7;--panel:#F7FFFE;--panel2:#D8F2EE;--border:#79B5AE;--ink-frame:#124249;
+  --text:#0B2429;--muted:#29545C;--accent:#BE3306;--accent-bg:#FFE1D4;--accent-fg:#FFFFFF;--accent-link:#A82D05;
+  --code:#0B2026;--code-fg:#DCFAF6;--kintsugi:#A36200;--via:#9E5E00;--ent:#006B75;--ent-fg:#FFFFFF;
+  --good:#116B43;--warn:#8A5200;--bad:#B82424;--canvas:#D4F3EE;
+  --chart-axis:#4E8782;--chart-text:#0B2429;--chart-sub:#29545C;
+  --chrome:rgba(255,255,255,.78);
+  --air1:rgba(255,106,43,.15);--air2:rgba(0,180,175,.18);
+  --m1:#BE3306;--m2:#006B75;--m3:#116B43;--m4:#8A5200;
+  color-scheme:light;
+}
+body[data-theme="sunburst"]{
+  --bg:#FFF3DA;--panel:#FFFDF7;--panel2:#F8E5BF;--border:#C9A46B;--ink-frame:#3A2212;
+  --text:#21130A;--muted:#5E3F2B;--accent:#C4271B;--accent-bg:#FFDCD7;--accent-fg:#FFFFFF;--accent-link:#9E1C12;
+  --code:#1D120C;--code-fg:#FCEFD8;--kintsugi:#9A5B00;--via:#9A5B00;--ent:#144FB5;--ent-fg:#FFFFFF;
+  --good:#1B6B3A;--warn:#8A4F00;--bad:#B51F1F;--canvas:#FAE7C0;
+  --chart-axis:#8F6D40;--chart-text:#21130A;--chart-sub:#5E3F2B;
+  --chrome:rgba(255,255,255,.82);
+  --air1:rgba(244,120,40,.18);--air2:rgba(20,79,181,.12);
+  --m1:#C4271B;--m2:#144FB5;--m3:#1B6B3A;--m4:#8A4F00;
+  color-scheme:light;
+}
+body{margin:0;display:grid;grid-template-columns:408px 1fr;height:100vh;background:var(--bg);color:var(--text);font:12.5px/1.5 var(--mono);
+  background-image:radial-gradient(ellipse 64% 55% at 12% 10%,var(--air1),transparent 65%),radial-gradient(ellipse 58% 52% at 88% 88%,var(--air2),transparent 62%)}
+body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;z-index:50;background:linear-gradient(90deg,var(--m1) 0%,var(--m2) 38%,var(--m3) 72%,var(--m1) 100%)}
 ::selection{background:var(--accent);color:var(--accent-fg)}
 *{scrollbar-width:thin;scrollbar-color:var(--ink-frame) var(--panel2)}
-::-webkit-scrollbar{width:11px;height:11px}
+::-webkit-scrollbar{width:10px;height:10px}
 ::-webkit-scrollbar-track{background:var(--panel2)}
-::-webkit-scrollbar-thumb{background:var(--ink-frame);border-radius:8px;border:2px solid var(--panel2)}
+::-webkit-scrollbar-thumb{background:var(--ink-frame);border-radius:999px;border:2px solid var(--panel2)}
 ::-webkit-scrollbar-thumb:hover{background:var(--accent)}
-aside{padding:24px 16px 16px;overflow:auto;border-right:2.5px solid var(--ink-frame);background:var(--panel)}
-h1{font-family:var(--display);font-weight:400;font-size:15px;letter-spacing:1.2px;text-transform:uppercase;margin:0 0 12px;display:flex;justify-content:space-between;align-items:center;gap:8px}
-h1 small{font-family:var(--mono);font-weight:700;font-size:9.5px;opacity:.75;text-transform:uppercase;letter-spacing:1.5px}
-a{color:var(--accent);font-size:11px;text-decoration:none;font-weight:800;text-transform:uppercase;letter-spacing:.5px;border-bottom:2px solid var(--accent);padding-bottom:1px}
+aside{padding:22px 16px 16px;overflow:auto;border-right:2px solid var(--ink-frame);background:linear-gradient(180deg,var(--panel),color-mix(in srgb,var(--panel2) 45%,var(--panel)))}
+h1{font-family:var(--display);font-weight:900;font-size:15px;letter-spacing:1.4px;text-transform:uppercase;margin:0 0 12px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+h1 small{font-family:var(--mono);font-weight:700;font-size:9.5px;opacity:.78;text-transform:uppercase;letter-spacing:1.5px}
+a{color:var(--accent-link);font-size:11px;text-decoration:none;font-weight:800;text-transform:uppercase;letter-spacing:.5px;border-bottom:2px solid var(--accent);padding-bottom:1px}
 a:hover{background:var(--accent);color:var(--accent-fg)}
-textarea{width:100%;height:195px;box-sizing:border-box;background:var(--code);color:var(--code-fg);border:2px solid var(--ink-frame);border-radius:12px;padding:10px;font:12px/1.5 var(--mono);resize:vertical}
-select,button{margin:6px 6px 4px 0;padding:6px 11px;border-radius:10px;border:2px solid var(--ink-frame);background:var(--panel2);color:var(--text);cursor:pointer;font:700 11px var(--mono);text-transform:uppercase;letter-spacing:.5px;transition:transform .07s ease,box-shadow .07s ease}
-button:hover:not(:disabled),select:hover{transform:translate(-1px,-1px);box-shadow:3px 3px 0 var(--ink-frame)}
-button:active:not(:disabled){transform:translate(1px,1px);box-shadow:none}
-button.primary{background:var(--accent);color:var(--accent-fg);border-color:var(--ink-frame);font-weight:800;box-shadow:2px 2px 0 var(--ink-frame)}
-button:disabled{opacity:.45;transform:none;box-shadow:none}
+textarea{width:100%;height:195px;box-sizing:border-box;background:var(--code);color:var(--code-fg);border:1.5px solid var(--ink-frame);border-radius:var(--r-googie);padding:10px;font:12px/1.5 var(--mono);resize:vertical}
+select,button{margin:6px 6px 4px 0;padding:6px 11px;border-radius:var(--r-btn);border:1.5px solid var(--ink-frame);background:linear-gradient(180deg,color-mix(in srgb,var(--panel2) 85%,var(--panel)),var(--panel2));color:var(--text);cursor:pointer;font:700 11px var(--mono);text-transform:uppercase;letter-spacing:.5px;box-shadow:inset 0 1px 0 var(--chrome);transition:transform .12s ease,box-shadow .12s ease,border-color .12s ease}
+button:hover:not(:disabled),select:hover{transform:translateY(-1px);border-color:var(--accent);box-shadow:inset 0 1px 0 var(--chrome),var(--shadow-sm)}
+button:active:not(:disabled){transform:translateY(0);box-shadow:none}
+button.primary{background:linear-gradient(135deg,var(--accent),color-mix(in srgb,var(--accent) 78%,var(--m3)));color:var(--accent-fg);border-color:var(--ink-frame);font-weight:800;box-shadow:inset 0 1px 0 var(--chrome),0 3px 12px color-mix(in srgb,var(--accent) 34%,transparent)}
+button:disabled{cursor:not-allowed;opacity:.45;transform:none;box-shadow:none}
 .row{display:grid;grid-template-columns:auto 1fr 52px;gap:8px;font:700 11px var(--mono);margin:3px 0;align-items:center}
-.row i{background:var(--accent);height:9px;align-self:center;border-radius:999px;border:1px solid var(--ink-frame)}
+.row i{background:var(--accent);height:9px;align-self:center;border-radius:999px;border:1px solid var(--ink-frame);display:block}
 .bs{max-width:128px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
-#view{min-width:0;overflow:hidden;touch-action:none;background:var(--canvas);background-image:radial-gradient(color-mix(in srgb,var(--ink-frame) 16%,transparent) 1.4px,transparent 1.4px);background-size:22px 22px;outline:2.5px solid var(--ink-frame);outline-offset:-2.5px}
+#view{min-width:0;overflow:hidden;touch-action:none;background:var(--canvas);
+  background-image:radial-gradient(ellipse 64% 54% at 50% 45%,var(--air2),transparent 65%),radial-gradient(color-mix(in srgb,var(--ink-frame) 18%,transparent) 1.2px,transparent 1.2px);
+  background-size:100% 100%,24px 24px;outline:2px solid var(--ink-frame);outline-offset:-2px}
 #info{margin:8px 0;font-size:11px;color:var(--muted)}
-#info::before{content:"> ";color:var(--accent);font-weight:800}
-body[data-theme="terminal"]::before,body[data-theme="uv"]::before,body[data-theme="tokyo"]::before{opacity:.5}
+#info::before{content:"* ";color:var(--accent);font-weight:800}
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
-@media(max-width:768px){body{grid-template-columns:1fr;grid-template-rows:auto 52vh;height:auto}select,input,textarea{font-size:16px}}
-</style></head><body data-theme="tokyo" class="dark">
+@media(max-width:768px){body{grid-template-columns:1fr;grid-template-rows:auto 52vh;height:auto}button{min-height:44px}select,input,textarea{font-size:16px}}
+</style></head><body data-theme="jetage" class="dark">
 <aside>
-  <h1 style="display:flex;align-items:center;justify-content:space-between;gap:10px"><span style="display:flex;align-items:center;gap:8px"><svg width="26" height="26" viewBox="0 0 36 36" aria-hidden="true"><rect x="2.5" y="2.5" width="31" height="31" rx="8" fill="none" stroke="var(--ink-frame)" stroke-width="2"/><path d="M25.6 22.8A10.2 10.2 0 1 1 26.8 13.4" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><path d="M18.8 19.6L28.4 28.4" fill="none" stroke="var(--kintsugi)" stroke-width="2.4" stroke-linecap="round"/><circle cx="15.2" cy="16.4" r="2.1" fill="var(--ent)"/></svg><span>QAP <small style="font-weight:500;font-size:12px;opacity:.7">Code Lab</small></span></span><span style="display:flex;gap:8px;align-items:center"><button id="themeBtn" style="margin:0;padding:3px 8px;font-size:12px">Auto</button><a href="/">&larr; 3D Studio</a></span></h1>
+  <h1 style="display:flex;align-items:center;justify-content:space-between;gap:10px"><span style="display:flex;align-items:center;gap:8px"><svg width="30" height="30" viewBox="-48 -48 352 352" aria-hidden="true"><rect x="-44" y="-44" width="344" height="344" rx="56" fill="var(--panel2)" stroke="var(--ink-frame)" stroke-width="14"/><path fill="var(--text)" d="M60 14h43v43h-43ZM106 14h43v43h-43ZM152 14h43v43h-43ZM14 60h43v43h-43ZM198 60h43v43h-43ZM14 106h43v43h-43ZM198 106h43v43h-43ZM14 152h43v43h-43ZM152 152h43v43h-43ZM60 198h43v43h-43ZM106 198h43v43h-43Z"/><path fill="var(--accent)" d="M207 193L232 205V234L207 246Z"/></svg><span style="display:flex;align-items:baseline;gap:8px"><svg height="15" viewBox="0 0 826 256" role="img" aria-label="QAP" style="display:block"><path fill="var(--text)" d="M60 14h43v43h-43ZM106 14h43v43h-43ZM152 14h43v43h-43ZM14 60h43v43h-43ZM198 60h43v43h-43ZM14 106h43v43h-43ZM198 106h43v43h-43ZM14 152h43v43h-43ZM152 152h43v43h-43ZM60 198h43v43h-43ZM106 198h43v43h-43ZM346 14h43v43h-43ZM392 14h43v43h-43ZM438 14h43v43h-43ZM300 60h43v43h-43ZM484 60h43v43h-43ZM300 106h43v43h-43ZM346 106h43v43h-43ZM392 106h43v43h-43ZM438 106h43v43h-43ZM484 106h43v43h-43ZM300 152h43v43h-43ZM484 152h43v43h-43ZM300 198h43v43h-43ZM484 198h43v43h-43ZM586 14h43v43h-43ZM632 14h43v43h-43ZM678 14h43v43h-43ZM724 14h43v43h-43ZM586 60h43v43h-43ZM770 60h43v43h-43ZM586 106h43v43h-43ZM632 106h43v43h-43ZM678 106h43v43h-43ZM724 106h43v43h-43ZM586 152h43v43h-43ZM586 198h43v43h-43Z"/><path fill="var(--accent)" d="M207 193L232 205V234L207 246Z"/></svg><small style="font-weight:600;font-size:11px;opacity:.78">Code Lab</small></span></span><span style="display:flex;gap:8px;align-items:center"><button id="themeBtn" style="margin:0;padding:4px 9px;font-size:11px">Jet-Age</button><a href="/">&larr; 3D Studio</a></span></h1>
   <textarea id="src">OPENQASM 3.0;
 qubit[6] q;
 h q[0];
@@ -5458,7 +5595,7 @@ cz q[2], q[5];</textarea>
     <button id="drag">DRAG Pulse</button><button id="grape">Stochastic Pulse</button>
     <button id="qec">Repetition QEC</button><button id="surface" type="button">Surface QEC</button>
   </div>
-  <svg id="plot" viewBox="0 0 300 150" hidden style="width:100%;margin-top:8px;background:var(--code);border:1px solid var(--border);border-radius:8px"></svg>
+  <svg id="plot" viewBox="0 0 300 150" hidden style="width:100%;margin-top:8px;background:var(--code);border:1.5px solid var(--border);border-radius:14px 5px 14px 5px"></svg>
   <div id="info" role="status"></div><div id="out"></div>
 </aside>
 <main id="view"></main>
@@ -5472,20 +5609,36 @@ function loadLabThree(cb){
 }
 const $=id=>document.getElementById(id), view=$("view");
 const sysDark=window.matchMedia("(prefers-color-scheme: dark)");
-const THEME_ORDER=["tokyo","acid","terminal","uv","bp","auto"];
-const THEME_META={tokyo:{label:"Tokyo",dark:true},acid:{label:"Paper",dark:false},terminal:{label:"Terminal",dark:true},uv:{label:"Nocturne",dark:true},bp:{label:"Slate",dark:false}};
-let themeMode=localStorage.qa_theme_v14||"tokyo";
-if(themeMode==="light")themeMode="acid";else if(themeMode==="dark")themeMode="tokyo";
-if(!THEME_ORDER.includes(themeMode))themeMode="tokyo";
+const THEME_ORDER=["jetage","chrome","starlite","oscillo","miami","sunburst","auto"];
+const THEME_META={
+  jetage:{label:"Noir Chrome",dark:true},
+  chrome:{label:"Alloy Light",dark:false},
+  starlite:{label:"Starlite",dark:true},
+  oscillo:{label:"Cryo Scope",dark:true},
+  miami:{label:"Googie Aqua",dark:false},
+  sunburst:{label:"Sunburst",dark:false}
+};
+let themeMode=localStorage.qa_theme_v16||"jetage";
+if(themeMode==="light")themeMode="chrome";else if(themeMode==="dark")themeMode="jetage";
+if(!THEME_ORDER.includes(themeMode))themeMode="jetage";
 function applyTheme(){
-  const t=themeMode==="auto"?(sysDark.matches?"tokyo":"acid"):themeMode,meta=THEME_META[t]||THEME_META.tokyo;
+  const t=themeMode==="auto"?(sysDark.matches?"jetage":"chrome"):themeMode,meta=THEME_META[t]||THEME_META.jetage;
   document.body.dataset.theme=t;
   document.body.classList.toggle("dark",meta.dark);
   $("themeBtn").textContent=themeMode==="auto"?`Auto:${meta.label}`:meta.label;
 }
-$("themeBtn").onclick=()=>{themeMode=THEME_ORDER[(THEME_ORDER.indexOf(themeMode)+1)%THEME_ORDER.length];try{localStorage.qa_theme_v14=themeMode}catch(e){}applyTheme()};
+$("themeBtn").onclick=()=>{themeMode=THEME_ORDER[(THEME_ORDER.indexOf(themeMode)+1)%THEME_ORDER.length];try{localStorage.qa_theme_v16=themeMode}catch(e){}applyTheme()};
 if(sysDark.addEventListener) sysDark.addEventListener("change",()=>{if(themeMode==="auto")applyTheme()});
 applyTheme();
+
+const _labCache=new Map();
+async function labFastGet(url){
+  if(_labCache.has(url))return _labCache.get(url);
+  const r=await fetch(url); const d=await r.json();
+  if(!r.ok)throw Error(typeof d.detail==="string"?d.detail:"Request failed");
+  if(_labCache.size>=32)_labCache.delete(_labCache.keys().next().value);
+  _labCache.set(url,d); return d;
+}
 
 let scene=null, cam=null, gl=null, chip=null, rad=9, th=0.5, ph=1.1, drag=null, lastLabRes=null;
 function initStandalone3D(){
@@ -5515,18 +5668,18 @@ function build(d){
   const c=[0,1,2].map(k=>Math.max(...d.pos.map(p=>p[k]))/2);
   const at=d.pos.map(p=>new THREE.Vector3((p[0]-c[0])*1.6,(p[2]-c[2])*1.4,(p[1]-c[1])*1.6));
   rad=Math.min(85,Math.max(7,Math.max(3,...at.map(v=>v.length()))*2.3));
-  d.edges.forEach(([a,b])=>chip.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([at[a],at[b]]),new THREE.LineBasicMaterial({color:0x5a8db4}))));
+  d.edges.forEach(([a,b])=>chip.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([at[a],at[b]]),new THREE.LineBasicMaterial({color:0xa2aaad}))));
   const p1Arr=Array.isArray(d.qubit_p1)?d.qubit_p1:null;
   at.forEach((v,i)=>{
     let p=0;
     if(p1Arr && p1Arr[i]!==undefined) p=p1Arr[i];
     else for(const [k,r] of Object.entries(d.result)) if(k[i]==="1") p+=r.p;
     p=Math.max(0,Math.min(1,p));
-    const m=new THREE.Mesh(new THREE.SphereGeometry(.26,20,14),new THREE.MeshPhongMaterial({color:new THREE.Color(0x5A7FB5).lerp(new THREE.Color(0xC98A3E),p),shininess:70}));
+    const m=new THREE.Mesh(new THREE.SphereGeometry(.26,20,14),new THREE.MeshPhongMaterial({color:new THREE.Color(0xA2AAAD).lerp(new THREE.Color(0xE0591F),p),shininess:80}));
     m.position.copy(v); chip.add(m);
   }); draw();
 }
-const fmtBs=bs=>bs.length>14?bs.slice(0,6)+"…"+bs.slice(-4):bs;
+const fmtBs=bs=>bs.length>14?bs.slice(0,6)+"..."+bs.slice(-4):bs;
 let runSeq=0;
 $("go").onclick=async()=>{
   const mySeq=++runSeq;
@@ -5571,9 +5724,9 @@ function plot(series,labels,note,errs=null){
   $("plot").innerHTML=`<line x1="30" y1="132" x2="294" y2="132" stroke="var(--chart-axis)" stroke-width="2"/><line x1="30" y1="22" x2="30" y2="132" stroke="var(--chart-axis)" stroke-width="2"/>${lines}${leg}<text x="2" y="28" fill="var(--chart-sub)" font-size="10" font-family="monospace">${hi.toFixed(2)}</text><text x="2" y="134" fill="var(--chart-sub)" font-size="10" font-family="monospace">${lo.toFixed(2)}</text>`;
   $("info").textContent=note;
 }
-for(const m of ["drag","grape"]) $(m).onclick=async()=>{try{const d=await (await fetch("/pulse?method="+m)).json(); plot([0,1].map(j=>d.wave.map(w=>w[j])),["I(t)","Q(t)"],`${m==="grape"?"Stochastic pulse search":"DRAG"} (alpha=${d.alpha_mhz} MHz): avg gate fidelity ${d.fidelity.toFixed(5)}, leakage ${d.leakage.toExponential(1)}.`)}catch(e){$("info").textContent="Error: "+e.message}};
-$("qec").onclick=async()=>{try{const d=await (await fetch("/qec")).json(); plot(Object.values(d.curves),Object.keys(d.curves).map(k=>"d="+k),"Repetition QEC (d=1,3,5,7)")}catch(e){$("info").textContent="Error: "+e.message}};
-$("surface").onclick=async()=>{try{$("info").textContent="Running Stim + PyMatching surface code (d=3, 5, 7)..."; const d=await (await fetch("/surface")).json(); const keys=Object.keys(d.curves); plot(keys.map(k=>d.curves[k]),keys,`Stim + PyMatching rotated surface code (${d.shots} shots/pt, 1-sigma error bars).`,keys.map(k=>d.errors[k]))}catch(e){$("info").textContent="Error: "+e.message}};
+for(const m of ["drag","grape"]) $(m).onclick=async()=>{try{const d=await labFastGet("/pulse?method="+m); plot([0,1].map(j=>d.wave.map(w=>w[j])),["I(t)","Q(t)"],`${m==="grape"?"Stochastic pulse search":"DRAG"} (alpha=${d.alpha_mhz} MHz): avg gate fidelity ${d.fidelity.toFixed(5)}, leakage ${d.leakage.toExponential(1)}.`)}catch(e){$("info").textContent="Error: "+e.message}};
+$("qec").onclick=async()=>{try{const d=await labFastGet("/qec"); plot(Object.values(d.curves),Object.keys(d.curves).map(k=>"d="+k),"Repetition QEC (d=1,3,5,7)")}catch(e){$("info").textContent="Error: "+e.message}};
+$("surface").onclick=async()=>{try{$("info").textContent="Running Stim + PyMatching surface code (d=3, 5, 7)..."; const d=await labFastGet("/surface"); const keys=Object.keys(d.curves); plot(keys.map(k=>d.curves[k]),keys,`Stim + PyMatching rotated surface code (${d.shots} shots/pt, 1-sigma error bars).`,keys.map(k=>d.errors[k]))}catch(e){$("info").textContent="Error: "+e.message}};
 const demos={
   Bell:"OPENQASM 3.0;\nqubit[2] q;\nh q[0];\ncx q[0], q[1];",
   GHZ:"OPENQASM 3.0;\nqubit[8] q;\nh q[0];\n"+Array.from({length:7},(_,i)=>`cx q[${i}], q[${i+1}];`).join("\n"),
@@ -5590,7 +5743,7 @@ if(window.__QAP_LAB_BOOT__){
   const d=window.__QAP_LAB_BOOT__;
   const entries=Object.entries(d.result||{}).sort((a,b)=>b[1].p-a[1].p);
   $("info").textContent=`Routed SWAPs: ${d.swaps||0}${d.purity!==undefined?" · Purity "+d.purity.toFixed(3):""}${d.duration_ns?" · "+Math.round(d.duration_ns)+" ns":""}`;
-  $("out").innerHTML=entries.slice(0,24).map(([bs,r])=>`<div class="row"><span title="|${bs}>">|${fmtBs(bs)}&gt;</span><div class="bar"><i style="width:${(r.p*100).toFixed(1)}%"></i></div><span>${(r.p*100).toFixed(1)}%</span></div>`).join("");
+  $("out").innerHTML=entries.slice(0,24).map(([bs,r])=>`<div class="row"><span title="|${bs}>">|${fmtBs(bs)}&gt;</span><i style="width:${(r.p*100).toFixed(1)}%"></i><span>${(r.p*100).toFixed(1)}%</span></div>`).join("");
   lastLabRes=d;
 }else{$("go").click();}
 loadLabThree(initStandalone3D);
@@ -5599,7 +5752,7 @@ loadLabThree(initStandalone3D);
 
 
 # ============================================================================
-# 6. FASTAPI ENDPOINTS
+# 6. FASTAPI ENDPOINTS & HIGH-SPEED RETRIEVAL CACHES
 # ============================================================================
 app = FastAPI(title="QAP: Quantum Architectural Processor")
 app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
@@ -5607,10 +5760,30 @@ app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
 _THREE_CDN_URL = "https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"
 _THREE_CACHE_PATH = Path.home() / ".cache" / "qap" / "three.r128.min.js"
 _THREE_MEM_BYTES: bytes | None = None
-_BOOT_HTML_CACHE: dict[str, tuple[str, str]] = {}
-_MAT_CACHE: dict[tuple, dict] = {}
-_GUIDE_CACHE: dict[tuple, dict] = {}
-_TRACE_CACHE: dict[tuple, dict] = {}
+_BOOT_HTML_CACHE: dict[str, tuple[str, bytes, str]] = {}
+_MAT_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_GUIDE_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_SWEEP_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_TRACE_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_PULSE_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_QEC_CACHE: dict[str, dict] = {}
+_ATOM_BUILD_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_ATOM_CATALOG_CACHE: dict | None = None
+
+
+def _lru_get(cache: OrderedDict, key):
+    hit = cache.get(key)
+    if hit is not None:
+        cache.move_to_end(key)
+    return hit
+
+
+def _lru_put(cache: OrderedDict, key, val, maxsize: int):
+    cache[key] = val
+    cache.move_to_end(key)
+    while len(cache) > maxsize:
+        cache.popitem(last=False)
+    return val
 
 
 class MaterialSpec(BaseModel):
@@ -5665,17 +5838,13 @@ def _spec_key(spec: MaterialSpec) -> tuple:
 
 def _cached_material_stack(spec: MaterialSpec) -> dict:
     key = _spec_key(spec)
-    hit = _MAT_CACHE.get(key)
+    hit = _lru_get(_MAT_CACHE, key)
     if hit is not None:
         return hit
-    res = compute_material_stack(spec)
-    if len(_MAT_CACHE) >= 256:
-        _MAT_CACHE.pop(next(iter(_MAT_CACHE)))
-    _MAT_CACHE[key] = res
-    return res
+    return _lru_put(_MAT_CACHE, key, compute_material_stack(spec), 512)
 
 
-def _build_boot_html(kind: str) -> tuple[str, str]:
+def _build_boot_html(kind: str) -> tuple[str, bytes, str]:
     cached = _BOOT_HTML_CACHE.get(kind)
     if cached is not None:
         return cached
@@ -5691,32 +5860,41 @@ def _build_boot_html(kind: str) -> tuple[str, str]:
             t1=float(sp["t1"]), t2=float(sp["t2"]), p1q=float(sp["p2q"]) / 8.0,
             p2q=float(sp["p2q"]), readout=float(sp["readout"]), zz_mhz=float(sp["zz_khz"]) / 1000.0,
         ))
-        payload = json.dumps({"mat": mat, "trace": tr}, separators=(",", ":")).replace("</", "<\/")
+        payload = json.dumps({"mat": mat, "trace": tr}, separators=(",", ":")).replace("</", "<\\/")
         html = BENCH.replace("<!--__QAP_BOOT__-->", f"<script>window.__QAP_BOOT__={payload};</script>", 1)
     else:
         lab_qasm = "OPENQASM 3.0;\nqubit[8] q;\nh q[0];\n" + "\n".join(f"cx q[{i}], q[{i+1}];" for i in range(7))
         lab_res = run(Job(qasm=lab_qasm, engine="ideal", shots=1024))
-        payload = json.dumps(lab_res, separators=(",", ":")).replace("</", "<\/")
+        payload = json.dumps(lab_res, separators=(",", ":")).replace("</", "<\\/")
         html = PAGE.replace("<!--__QAP_LAB_BOOT__-->", f"<script>window.__QAP_LAB_BOOT__={payload};</script>", 1)
-    etag = '"' + hashlib.sha256(html.encode("utf-8")).hexdigest()[:16] + '"'
-    _BOOT_HTML_CACHE[kind] = (html, etag)
-    return html, etag
+    raw = html.encode("utf-8")
+    gz = gzip.compress(raw, compresslevel=6)
+    etag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
+    _BOOT_HTML_CACHE[kind] = (html, gz, etag)
+    return html, gz, etag
+
+
+def _serve_boot_html(request: Request, kind: str) -> Response:
+    html, gz, etag = _build_boot_html(kind)
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache", "Vary": "Accept-Encoding"})
+    if "gzip" in request.headers.get("accept-encoding", "").lower():
+        return Response(
+            content=gz,
+            media_type="text/html; charset=utf-8",
+            headers={"Content-Encoding": "gzip", "ETag": etag, "Cache-Control": "no-cache", "Vary": "Accept-Encoding"},
+        )
+    return HTMLResponse(content=html, headers={"ETag": etag, "Cache-Control": "no-cache", "Vary": "Accept-Encoding"})
 
 
 @app.get("/", response_class=HTMLResponse)
 def bench(request: Request):
-    html, etag = _build_boot_html("bench")
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
-    return HTMLResponse(content=html, headers={"ETag": etag, "Cache-Control": "no-cache"})
+    return _serve_boot_html(request, "bench")
 
 
 @app.get("/lab", response_class=HTMLResponse)
 def home(request: Request):
-    html, etag = _build_boot_html("lab")
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
-    return HTMLResponse(content=html, headers={"ETag": etag, "Cache-Control": "no-cache"})
+    return _serve_boot_html(request, "lab")
 
 
 _THREE_WARM_STARTED = False
@@ -5751,11 +5929,17 @@ def _start_bg_warmup():
         return
     _THREE_WARM_STARTED = True
     def _runner():
-        try:
-            _build_boot_html("bench")
-        except Exception:
-            pass
-        _warm_three_bg()
+        for fn in (
+            lambda: _build_boot_html("bench"),
+            lambda: _build_boot_html("lab"),
+            lambda: materials_guide(MaterialSpec()),
+            lambda: qec(),
+            _warm_three_bg,
+        ):
+            try:
+                fn()
+            except Exception:
+                pass
     threading.Thread(target=_runner, daemon=True).start()
 
 
@@ -5782,7 +5966,7 @@ def materials_endpoint(spec: MaterialSpec):
 def materials_guide(spec: MaterialSpec):
     """Per-metal & per-substrate plain-language guide + all 64 pairs ranked."""
     gkey = _spec_key(spec.model_copy(update={"substrate": "*", "metal": "*"}))
-    hit = _GUIDE_CACHE.get(gkey)
+    hit = _lru_get(_GUIDE_CACHE, gkey)
     if hit is not None:
         return hit
     metals = [{
@@ -5805,34 +5989,42 @@ def materials_guide(spec: MaterialSpec):
             })
     rank.sort(key=lambda r: (r["warn"], -r["t1"]))
     out = {"metals": metals, "substrates": substrates, "rank": rank[:10]}
-    if len(_GUIDE_CACHE) >= 32:
-        _GUIDE_CACHE.pop(next(iter(_GUIDE_CACHE)))
-    _GUIDE_CACHE[gkey] = out
-    return out
+    return _lru_put(_GUIDE_CACHE, gkey, out, 64)
 
 
 @app.post("/materials/sweep")
 def materials_sweep(spec: MaterialSpec, kind: str = "temp"):
+    skey = (kind, _spec_key(spec))
+    hit = _lru_get(_SWEEP_CACHE, skey)
+    if hit is not None:
+        return hit
     if kind == "temp":
         xs = [10, 20, 35, 50, 75, 100, 130, 160, 190, 220, 250]
-        ys = [compute_material_stack(spec.model_copy(update={"temp_mk": x}))["t1_us"] for x in xs]
-        return {"x": xs, "y": ys, "title": "T1 Relaxation vs Cryostat Temp", "unit": "us", "x_unit": "mK",
-                "note": "Above ~120 mK, thermally broken Cooper pairs (quasiparticles) rapidly collapse T1."}
-    if kind == "ox":
+        ys = [_cached_material_stack(spec.model_copy(update={"temp_mk": x}))["t1_us"] for x in xs]
+        res = {"x": xs, "y": ys, "title": "T1 Relaxation vs Cryostat Temp", "unit": "us", "x_unit": "mK",
+               "note": "Above ~120 mK, thermally broken Cooper pairs (quasiparticles) rapidly collapse T1."}
+    elif kind == "ox":
         xs = [2, 5, 10, 15, 22, 30, 40, 50, 60]
-        ys = [compute_material_stack(spec.model_copy(update={"ox_time_min": x}))["f01_ghz"] for x in xs]
-        return {"x": xs, "y": ys, "title": "Qubit f01 vs AlOx Oxidation Time", "unit": "GHz", "x_unit": "min",
-                "note": "Longer O2 exposure thickens the AlOx tunnel barrier, lowering Ic and f01."}
-    if kind == "gap":
+        ys = [_cached_material_stack(spec.model_copy(update={"ox_time_min": x}))["f01_ghz"] for x in xs]
+        res = {"x": xs, "y": ys, "title": "Qubit f01 vs AlOx Oxidation Time", "unit": "GHz", "x_unit": "min",
+               "note": "Longer O2 exposure thickens the AlOx tunnel barrier, lowering Ic and f01."}
+    elif kind == "gap":
         xs = [8, 12, 16, 20, 28, 36, 48, 60, 75]
         ratio = spec.pad_width_um / max(6.0, spec.pad_gap_um)
-        ys = [compute_material_stack(spec.model_copy(update={"pad_gap_um": x, "pad_width_um": x * ratio}))["t1_us"] for x in xs]
-        return {"x": xs, "y": ys, "title": "T1 vs Shunt Pad Gap (Constant f01)", "unit": "us", "x_unit": "um",
-                "note": "Scaling pad gap and width together keeps f01 fixed while pulling electric fields out of lossy surface oxides (TLS), extending T1."}
-    xs = [2, 4, 6, 8, 10, 12, 15, 18, 22]
-    ys = [compute_material_stack(spec.model_copy(update={"cpw_s_um": x}))["z0_ohm"] for x in xs]
-    return {"x": xs, "y": ys, "title": "CPW Impedance Z0 vs Gap S", "unit": "Ohm", "x_unit": "um",
-            "note": "Match Z0 near 50 Ohm to minimize microwave reflections."}
+        ys = [_cached_material_stack(spec.model_copy(update={"pad_gap_um": x, "pad_width_um": x * ratio}))["t1_us"] for x in xs]
+        res = {"x": xs, "y": ys, "title": "T1 vs Shunt Pad Gap (Constant f01)", "unit": "us", "x_unit": "um",
+               "note": "Scaling pad gap and width together keeps f01 fixed while pulling electric fields out of lossy surface oxides (TLS), extending T1."}
+    elif kind == "readout":
+        xs = [25, 40, 55, 70, 85, 105, 125, 150, 175]
+        ys = [_cached_material_stack(spec.model_copy(update={"coupling_g_mhz": x}))["readout_metrics"]["fidelity_pct"] for x in xs]
+        res = {"x": xs, "y": ys, "title": "Single-Shot Readout Fidelity vs Coupling g/2pi", "unit": "%", "x_unit": "MHz",
+               "note": "Higher g boosts dispersive shift 2*chi and IQ SNR, until Purcell T1 decay during readout lowers fidelity."}
+    else:
+        xs = [2, 4, 6, 8, 10, 12, 15, 18, 22]
+        ys = [_cached_material_stack(spec.model_copy(update={"cpw_s_um": x}))["z0_ohm"] for x in xs]
+        res = {"x": xs, "y": ys, "title": "CPW Impedance Z0 vs Gap S", "unit": "Ohm", "x_unit": "um",
+               "note": "Match Z0 near 50 Ohm to minimize microwave reflections."}
+    return _lru_put(_SWEEP_CACHE, skey, res, 128)
 
 
 @app.post("/run")
@@ -5873,7 +6065,7 @@ def trace(job: Job):
         bool(job.route_on_chip), round(job.t1, 3), round(job.t2, 3),
         round(job.p1q, 6), round(job.p2q, 6), round(job.readout, 5), round(job.zz_mhz, 5),
     )
-    hit = _TRACE_CACHE.get(tkey)
+    hit = _lru_get(_TRACE_CACHE, tkey)
     if hit is not None:
         return hit
     try:
@@ -5924,10 +6116,7 @@ def trace(job: Job):
                 rho_l = rho.reshape([2] * (2 * n)).transpose(order).reshape(1 << n, 1 << n)
                 steps.append({**analyze_state(rho_l, logical(psi), n, job.readout if job.engine == "noisy" else 0.0), "time_ns": round(t_ns, 1)})
             res_out = {"steps": steps, "swaps": swaps, "unroutable": unroutable, "trace_mode": mode, "is_estimate": False}
-            if len(_TRACE_CACHE) >= 128:
-                _TRACE_CACHE.pop(next(iter(_TRACE_CACHE)))
-            _TRACE_CACHE[tkey] = res_out
-            return res_out
+            return _lru_put(_TRACE_CACHE, tkey, res_out, 256)
 
         if n <= 14:
             is_ideal = job.engine != "noisy"
@@ -5950,7 +6139,8 @@ def trace(job: Job):
                 n2q += 3 if is_swap else (1 if is2 else 0)
                 steps.append(analyze_statevector_fast(logical(psi), n, t_ns, job.t1, job.t2, job.p2q, n2q, ideal=is_ideal))
             mode14 = "Statevector" if is_ideal else "Statevector (rough est.)"
-            return {"steps": steps, "swaps": swaps, "unroutable": unroutable, "trace_mode": mode14, "is_estimate": not is_ideal}
+            res_out = {"steps": steps, "swaps": swaps, "unroutable": unroutable, "trace_mode": mode14, "is_estimate": not is_ideal}
+            return _lru_put(_TRACE_CACHE, tkey, res_out, 256)
 
         mps = _mps_init(n)
         cx4 = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]], complex)
@@ -5986,7 +6176,6 @@ def trace(job: Job):
             bl, tp = _mps_bloch_and_sample(mps, n, shots=256, seed=42)
             bl = [bl[p] for p in lay]
             tp = [["".join(k[p] for p in lay), pr, ph] for k, pr, ph in tp]
-            # Exact single-qubit von Neumann entropy from MPS reduced states
             s1 = []
             for bx, by, bz in bl:
                 r_len = min(1.0, math.sqrt(bx * bx + by * by + bz * bz))
@@ -6014,19 +6203,29 @@ def trace(job: Job):
             })
         is_ideal_mps = job.engine != "noisy"
         mode_mps = "MPS-24Q" if is_ideal_mps else "MPS-24Q (rough est.)"
-        return {"steps": steps, "swaps": swaps, "unroutable": unroutable, "trace_mode": mode_mps, "is_estimate": not is_ideal_mps}
+        res_out = {"steps": steps, "swaps": swaps, "unroutable": unroutable, "trace_mode": mode_mps, "is_estimate": not is_ideal_mps}
+        return _lru_put(_TRACE_CACHE, tkey, res_out, 256)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/pulse")
 def pulses(method: str = "drag", alpha_mhz: float | None = None):
-    return drag(alpha_mhz=alpha_mhz) if method == "drag" else grape(alpha_mhz=alpha_mhz)
+    pkey = (method, None if alpha_mhz is None else round(float(alpha_mhz), 2))
+    hit = _lru_get(_PULSE_CACHE, pkey)
+    if hit is not None:
+        return hit
+    res = drag(alpha_mhz=alpha_mhz) if method == "drag" else grape(alpha_mhz=alpha_mhz)
+    return _lru_put(_PULSE_CACHE, pkey, res, 64)
 
 
 @app.get("/qec")
 def qec():
-    return qec_sweep()
+    hit = _QEC_CACHE.get("default")
+    if hit is None:
+        hit = qec_sweep()
+        _QEC_CACHE["default"] = hit
+    return hit
 
 
 @app.get("/surface")
@@ -6090,23 +6289,31 @@ class AtomImportReq(BaseModel):
 
 @app.get("/atoms/catalog")
 def atoms_catalog():
-    return {
-        "materials": {
-            k: {
-                "name": v["name"], "category": v["category"], "space_group": v["space_group"],
-                "cell": v["cell"], "source": v["source"], "provenance": v["provenance"], "notes": v["notes"],
-            }
-            for k, v in CRYSTAL_DB.items()
-        },
-        "elements": {k: {"Z": v["Z"], "mass": v["mass"], "r_cov": v["r_cov"], "color": v["color"]} for k, v in ELEMENTS_DATA.items()},
-    }
+    global _ATOM_CATALOG_CACHE
+    if _ATOM_CATALOG_CACHE is None:
+        _ATOM_CATALOG_CACHE = {
+            "materials": {
+                k: {
+                    "name": v["name"], "category": v["category"], "space_group": v["space_group"],
+                    "cell": v["cell"], "source": v["source"], "provenance": v["provenance"], "notes": v["notes"],
+                }
+                for k, v in CRYSTAL_DB.items()
+            },
+            "elements": {k: {"Z": v["Z"], "mass": v["mass"], "r_cov": v["r_cov"], "color": v["color"]} for k, v in ELEMENTS_DATA.items()},
+        }
+    return _ATOM_CATALOG_CACHE
 
 
 @app.post("/atoms/build")
 def atoms_build(req: AtomBuildReq):
+    akey = (req.material_id, int(req.nx), int(req.ny), int(req.nz))
+    hit = _lru_get(_ATOM_BUILD_CACHE, akey)
+    if hit is not None:
+        return hit
     try:
         st = build_crystal(req.material_id, req.nx, req.ny, req.nz)
-        return {"structure": st, "analysis": analyze_structure(st), "xrd": simulate_powder_xrd(st)}
+        out = {"structure": st, "analysis": analyze_structure(st), "xrd": simulate_powder_xrd(st)}
+        return _lru_put(_ATOM_BUILD_CACHE, akey, out, 64)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -6243,7 +6450,7 @@ def run_selftest():
     assert len(bell_tr["steps"][-1]["entanglement"]) == 1 and bell_tr["steps"][-1]["entanglement"][0][2] > 0.9
     assert bell_tr["steps"][-1]["max_concurrence"] > 0.99 and bell_tr["steps"][-1]["max_chsh"] > 2.8
 
-    # 9. Exact 8Q two-Bell-pair separation (no false cross-pair beam) & 8Q GHZ physics
+    # 9. Exact 8Q two-Bell-pair separation & 8Q GHZ physics
     two_bell = trace(Job(qasm="qubit[8] q; h q[0]; cx q[0], q[1]; h q[2]; cx q[2], q[3];", engine="ideal", route_on_chip=False))
     pairs_2b = {(e[0], e[1]) for e in two_bell["steps"][-1]["entanglement"]}
     assert pairs_2b == {(0, 1), (2, 3)}, f"False cross-pair entanglement in 8Q: {pairs_2b}"
@@ -6262,7 +6469,7 @@ def run_selftest():
     disc_tr = trace(Job(qasm="qubit[2] q; h q[0]; cx q[0], q[1];", engine="ideal", edges=[], route_on_chip=True))
     assert disc_tr["unroutable"] == 1
 
-    # 12. Fix 1: /trace above 7 qubits: ideal=100% & purity=1.00; noisy >7Q labeled rough estimate
+    # 12. /trace above 7 qubits: ideal=100% & purity=1.00; noisy >7Q labeled rough estimate
     for n_big in (8, 16):
         q_big = f"OPENQASM 3.0;\nqubit[{n_big}] q;\nh q[0];\ncx q[0], q[1];"
         tr_id = trace(Job(qasm=q_big, engine="ideal", route_on_chip=False))
@@ -6271,7 +6478,7 @@ def run_selftest():
         tr_ns = trace(Job(qasm=q_big, engine="noisy", route_on_chip=False))
         assert tr_ns["is_estimate"] is True and "rough est." in tr_ns["trace_mode"], f"Noisy {n_big}Q missing rough estimate label: {tr_ns['trace_mode']}"
 
-    # 13. Fix 2: Collision-free auto-assignment on 19Q 28-edge chip (neighbors >= 65 MHz, avoid |alpha|, prefer CR < |alpha|)
+    # 13. Collision-free auto-assignment on 19Q 28-edge chip
     chip19_q = [[1,1,0],[2,1,0],[3,1,0],[2,2,0],[3,2,0],[1,2,0],[1,3,0],[2,3,0],[3,3,0],[4,1,0],[4,2,0],[4,3,0],[5,1,0],[5,2,0],[5,3,0],[6,1,0],[6,2,0],[4,2,1],[3,2,1]]
     chip19_e = [[0,1],[1,2],[1,3],[2,4],[3,4],[0,5],[3,5],[5,6],[3,7],[6,7],[4,8],[7,8],[2,9],[4,10],[9,10],[8,11],[10,11],[9,12],[10,13],[12,13],[11,14],[13,14],[12,15],[13,16],[15,16],[10,17],[17,18],[4,18]]
     mat_c19 = compute_material_stack(MaterialSpec(qubits=chip19_q, edges=chip19_e, vias=[{"x":4,"y":2,"from":0,"to":1,"type":"indium_bump"}], qubit_freqs=[]))
@@ -6281,25 +6488,25 @@ def run_selftest():
         df_e = abs(mat_c19["qubit_freqs"][ea] - mat_c19["qubit_freqs"][eb])
         assert df_e >= 0.065 and abs(df_e - abs_a_ghz) >= 0.035 and df_e < abs_a_ghz, f"Edge {ea}-{eb} df={df_e}"
 
-    # 14. Fix 3: DRAG uses device anharmonicity and reports average gate fidelity
+    # 14. DRAG uses device anharmonicity and reports average gate fidelity
     dr_dev = drag(alpha_mhz=mat_d["alpha_mhz"])
     assert abs(dr_dev["alpha_mhz"] - mat_d["alpha_mhz"]) < 0.2, f"DRAG alpha mismatch: {dr_dev['alpha_mhz']} vs {mat_d['alpha_mhz']}"
     assert dr_dev["metric"] == "average_gate_fidelity" and dr_dev["fidelity"] > 0.999 and dr_dev["leakage"] < 1e-4
     dr_alt = drag(alpha_mhz=-180.0)
     assert abs(dr_alt["alpha_mhz"] - (-180.0)) < 0.2 and dr_alt["beta_ns"] != dr_dev["beta_ns"]
 
-    # 15. Science: Exact charge-basis diagonalization & Stim+PyMatching d=3,5,7 with error bars
+    # 15. Exact charge-basis diagonalization & Stim+PyMatching d=3,5,7 with error bars
     assert abs(mat_d["f01_exact_ghz"] - mat_d["f01_approx_ghz"]) < 0.1
-    assert mat_d["alpha_exact_mhz"] < mat_d["alpha_approx_mhz"]  # exact transmon anharmonicity is slightly more negative than -EC
+    assert mat_d["alpha_exact_mhz"] < mat_d["alpha_approx_mhz"]
     assert mat_d["estimates"]["yield_pct"] and mat_d["estimates"]["qv_log2"] and mat_d["estimates"]["zz_khz"]
     surf = surface_sweep(distances=(3, 5, 7), shots=600)
     assert set(surf["curves"].keys()) == {"d=3", "d=5", "d=7"} and set(surf["errors"].keys()) == {"d=3", "d=5", "d=7"}
     assert all(len(surf["curves"][k]) == len(surf["p"]) and len(surf["errors"][k]) == len(surf["p"]) for k in ("d=3", "d=5", "d=7"))
-    assert surf["curves"]["d=7"][0] <= surf["curves"]["d=3"][0] + 0.02  # below threshold d=7 <= d=3
+    assert surf["curves"]["d=7"][0] <= surf["curves"]["d=3"][0] + 0.02
 
     # 16. Downstream exact transmon propagation & provenance
-    assert mat_d["f01_ghz"] == mat_d["f01_exact_ghz"], f"Downstream f01 not exact: {mat_d['f01_ghz']} vs {mat_d['f01_exact_ghz']}"
-    assert mat_d["alpha_mhz"] == mat_d["alpha_exact_mhz"], f"Downstream alpha not exact: {mat_d['alpha_mhz']} vs {mat_d['alpha_exact_mhz']}"
+    assert mat_d["f01_ghz"] == mat_d["f01_exact_ghz"]
+    assert mat_d["alpha_mhz"] == mat_d["alpha_exact_mhz"]
     assert "provenance" in mat_d and mat_d["provenance"]["alpha_mhz"]["kind"] == "computed"
 
     # 17. Atom Engine: Si nearest-neighbor ~2.35 A, bcc Ta CN = 8, Si XRD (111) near 28.4 deg and (222) absent
@@ -6327,7 +6534,7 @@ def run_selftest():
         ("poscar", export_poscar, import_poscar),
     ]:
         reimp = imp_fn(exp_fn(si_ed))
-        assert len(reimp["atoms"]) == len(si_ed["atoms"]), f"{fmt_name} atom count mismatch: {len(reimp['atoms'])} vs {len(si_ed['atoms'])}"
+        assert len(reimp["atoms"]) == len(si_ed["atoms"]), f"{fmt_name} atom count mismatch"
         assert Counter(a["el"] for a in reimp["atoms"]) == Counter(a["el"] for a in si_ed["atoms"]), f"{fmt_name} species mismatch"
 
     # 19. Atom Engine: Surface slab & metal-substrate interface sanity
@@ -6336,17 +6543,31 @@ def run_selftest():
     iface_ta_sap = build_interface("ta_alpha", "sapphire", (1, 1, 0), (0, 0, 1))
     assert iface_ta_sap["interface_info"] is not None and len(iface_ta_sap["atoms"]) > 10
 
-    # 20. Fast-Load: Bootstrapped HTML, ETag 304, GZip & Material/Guide LRU cache
-    html_b, etag_b = _build_boot_html("bench")
-    html_l, etag_l = _build_boot_html("lab")
-    assert "window.__QAP_BOOT__=" in html_b and etag_b.startswith('"')
-    assert "window.__QAP_LAB_BOOT__=" in html_l and etag_l.startswith('"')
+    # 20. Airbrush & Googie Themes + Fast Retrieval (pre-gzipped boot, LRU caches, zero em dashes)
+    html_b, gz_b, etag_b = _build_boot_html("bench")
+    html_l, gz_l, etag_l = _build_boot_html("lab")
+    assert "window.__QAP_BOOT__=" in html_b and etag_b.startswith('"') and len(gz_b) < len(html_b.encode("utf-8"))
+    assert "window.__QAP_LAB_BOOT__=" in html_l and etag_l.startswith('"') and len(gz_l) < len(html_l.encode("utf-8"))
     assert "@import url(" not in html_b and "@import url(" not in html_l
     assert "fonts.googleapis.com" not in html_b and "fonts.googleapis.com" not in html_l
-    assert '<body data-theme="tokyo" class="dark">' in html_b and '<body data-theme="tokyo" class="dark">' in html_l
+    assert '<body data-theme="jetage" class="dark">' in html_b and '<body data-theme="jetage" class="dark">' in html_l
+    assert "\u2014" not in html_b and "\u2014" not in html_l
     g1 = materials_guide(MaterialSpec())
     g2 = materials_guide(MaterialSpec())
     assert g1 is g2 and len(g1["rank"]) == 10
+    sw1 = materials_sweep(MaterialSpec(), kind="temp")
+    sw2 = materials_sweep(MaterialSpec(), kind="temp")
+    assert sw1 is sw2
+    p1 = pulses("drag", -280.0)
+    p2 = pulses("drag", -280.0)
+    assert p1 is p2
+    ab1 = atoms_build(AtomBuildReq(material_id="si_hr"))
+    ab2 = atoms_build(AtomBuildReq(material_id="si_hr"))
+    assert ab1 is ab2
+    assert "readout_metrics" in mat_d and 50.0 <= mat_d["readout_metrics"]["fidelity_pct"] <= 99.99
+    assert mat_d["t2_echo_us"] >= mat_d["t2_us"] and len(mat_d["vna"]["s21_db_1"]) == len(mat_d["vna"]["s21_db"])
+    sw_ro = materials_sweep(MaterialSpec(), kind="readout")
+    assert len(sw_ro["x"]) == len(sw_ro["y"]) and max(sw_ro["y"]) > 80.0
 
     print("ALL SELFTESTS PASSED:", {
         "f01_ghz": mat_d["f01_ghz"], "f01_exact_ghz": mat_d["f01_exact_ghz"],
@@ -6360,29 +6581,60 @@ def run_selftest():
 
 
 def run_benchmark():
-    import gzip as _gzip
     import time as _time
+    _BOOT_HTML_CACHE.clear()
+    _MAT_CACHE.clear()
+    _GUIDE_CACHE.clear()
+    _SWEEP_CACHE.clear()
+    _TRACE_CACHE.clear()
+
     t0 = _time.perf_counter()
-    html_b, etag_b = _build_boot_html("bench")
+    html_b, gz_b, etag_b = _build_boot_html("bench")
     t_boot = (_time.perf_counter() - t0) * 1000
     t0 = _time.perf_counter()
     _build_boot_html("bench")
     t_boot_hit = (_time.perf_counter() - t0) * 1000
-    gz_b = _gzip.compress(html_b.encode("utf-8"), compresslevel=6)
+
     t0 = _time.perf_counter()
     materials_guide(MaterialSpec())
     t_guide_cold = (_time.perf_counter() - t0) * 1000
     t0 = _time.perf_counter()
     materials_guide(MaterialSpec())
     t_guide_hit = (_time.perf_counter() - t0) * 1000
+
+    t0 = _time.perf_counter()
+    materials_sweep(MaterialSpec(), kind="temp")
+    t_sweep_cold = (_time.perf_counter() - t0) * 1000
+    t0 = _time.perf_counter()
+    materials_sweep(MaterialSpec(), kind="temp")
+    t_sweep_hit = (_time.perf_counter() - t0) * 1000
+
+    q8 = Job(qasm="OPENQASM 3.0;\nqubit[8] q;\nh q[0];\ncx q[0], q[1];", engine="ideal", route_on_chip=False)
+    t0 = _time.perf_counter()
+    trace(q8)
+    t_trace8_cold = (_time.perf_counter() - t0) * 1000
+    t0 = _time.perf_counter()
+    trace(q8)
+    t_trace8_hit = (_time.perf_counter() - t0) * 1000
+
+    si_c = build_crystal("si_hr", 1, 1, 1)
+    t0 = _time.perf_counter()
+    simulate_powder_xrd(si_c)
+    t_xrd_ms = (_time.perf_counter() - t0) * 1000
+
     print(json.dumps({
         "bench_raw_bytes": len(html_b.encode("utf-8")),
         "bench_gzip_bytes": len(gz_b),
         "gzip_ratio": round(len(html_b.encode("utf-8")) / len(gz_b), 2),
         "boot_build_cold_ms": round(t_boot, 2),
-        "boot_build_cached_ms": round(t_boot_hit, 3),
+        "boot_build_cached_ms": round(t_boot_hit, 4),
         "guide_64pairs_cold_ms": round(t_guide_cold, 2),
-        "guide_64pairs_cached_ms": round(t_guide_hit, 3),
+        "guide_64pairs_cached_ms": round(t_guide_hit, 4),
+        "sweep_temp_cold_ms": round(t_sweep_cold, 2),
+        "sweep_temp_cached_ms": round(t_sweep_hit, 4),
+        "trace_8q_cold_ms": round(t_trace8_cold, 2),
+        "trace_8q_cached_ms": round(t_trace8_hit, 4),
+        "xrd_si_ms": round(t_xrd_ms, 2),
         "etag": etag_b,
     }, indent=2))
 
